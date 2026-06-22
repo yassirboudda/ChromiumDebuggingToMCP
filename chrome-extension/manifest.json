@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DevTools MCP Logger",
-  "description": "Captures all browser activity (network, console, errors, DOM) via Chrome DevTools Protocol and sends it to a local MCP server for GitHub Copilot integration.",
-  "version": "1.0.0",
+  "description": "Capture browser network, console & errors via CDP. Send activity to a local MCP server for AI coding assistants.",
+  "version": "1.1.0",
   "permissions": [
     "debugger",
     "activeTab",
