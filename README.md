@@ -24,19 +24,22 @@ A Chrome extension + MCP server that captures browser activity (network requests
 ### Chrome Extension
 - One-click activation per tab (click the extension icon → "Activate")
 - Real-time capture of:
-  - **Network requests** (URLs, methods, status codes, headers, timing)
+  - **Network requests** (URLs, methods, status codes, headers, timing, response bodies when available)
   - **Console output** (log, warn, error, info with stack traces)
   - **JavaScript errors** & exceptions
   - **DOM mutations** (node insertions, removals, attribute changes)
   - **Performance metrics** (page load, DOMContentLoaded, etc.)
   - **Script sources** parsed by the browser
+- **HAR 1.2 export** — click **Export HAR** in the popup or Journal to download a `.har` file
 - **Recording indicator** (red "REC" badge) on active tabs
 - **Log Journal** window with:
   - Category filtering (errors, network, console, DOM, performance, sources)
-  - Text search across all logs
+  - Full search across all logs
   - Copy all as text or JSON
+  - HAR export
   - Per-entry copy button
   - Auto-scroll with manual override
+- Works offline for HAR export — the local MCP server is optional
 - Auto-cleanup on page close or deactivation
 
 ### MCP Server
