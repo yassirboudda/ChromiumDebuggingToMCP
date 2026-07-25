@@ -19,10 +19,35 @@ document.addEventListener("DOMContentLoaded", () => {
   const copyBtn = document.getElementById("copy-btn");
   const copyJsonBtn = document.getElementById("copy-json-btn");
   const exportHarBtn = document.getElementById("export-har-btn");
+  const exportMdBtn = document.getElementById("export-md-btn");
+  const exportTxtBtn = document.getElementById("export-txt-btn");
   const clearBtn = document.getElementById("clear-btn");
   const statusText = document.getElementById("status-text");
   const entryCount = document.getElementById("entry-count");
   const toast = document.getElementById("copy-toast");
+
+  function downloadExport(format) {
+    chrome.runtime.sendMessage({ action: "export", tabId, format }, (resp) => {
+      if (!resp?.success) {
+        showToast(resp?.error || "Export failed");
+        return;
+      }
+      if (resp.entryCount === 0) {
+        showToast("Nothing to export yet");
+        return;
+      }
+      const blob = new Blob([resp.content], { type: resp.mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = resp.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Exported ${resp.filename}`);
+    });
+  }
 
   // Filter change
   filterSelect.addEventListener("change", (e) => {
@@ -53,28 +78,9 @@ document.addEventListener("DOMContentLoaded", () => {
     copyToClipboard(JSON.stringify(filteredEntries, null, 2));
   });
 
-  // Export HAR
-  exportHarBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ action: "getHar", tabId }, (resp) => {
-      if (!resp?.har || !resp.har.log?.entries?.length) {
-        showToast("No HAR entries yet");
-        return;
-      }
-      const blob = new Blob([JSON.stringify(resp.har, null, 2)], {
-        type: "application/json",
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      a.href = url;
-      a.download = `devtools-mcp-${stamp}.har`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast(`Exported ${resp.entryCount} HAR entries`);
-    });
-  });
+  exportHarBtn.addEventListener("click", () => downloadExport("har"));
+  exportMdBtn.addEventListener("click", () => downloadExport("md"));
+  exportTxtBtn.addEventListener("click", () => downloadExport("txt"));
 
   // Clear
   clearBtn.addEventListener("click", () => {
@@ -233,8 +239,16 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      statusText.textContent = resp.active ? "● Recording" : "○ Inactive";
-      statusText.style.color = resp.active ? "#a6e3a1" : "#6c7086";
+      statusText.textContent = resp.active
+        ? resp.paused
+          ? "❚❚ Paused"
+          : `● Recording${resp.mode ? ` (${resp.mode})` : ""}`
+        : "○ Inactive";
+      statusText.style.color = resp.active
+        ? resp.paused
+          ? "#f9e2af"
+          : "#a6e3a1"
+        : "#6c7086";
 
       if (resp.journal && resp.journal.length !== allEntries.length) {
         allEntries = resp.journal;

@@ -1,43 +1,130 @@
 /**
  * DevTools MCP Logger - Background Service Worker
  *
- * Attaches to Chrome DevTools Protocol via chrome.debugger API,
- * captures page events (including HAR-ready network traffic),
- * and sends them to the MCP server's HTTP endpoint.
+ * Modes: logs | network | both
+ * Pause keeps debugger attached but skips new events.
+ * HAR is built from Network CDP events (pending + finished).
  */
 
-const MCP_SERVER_URL = "http://127.0.0.1:9223";
+const DEFAULT_SETTINGS = {
+  mcpUrl: "http://127.0.0.1:9223",
+  authType: "none", // none | bearer | basic | header
+  authToken: "",
+  authUsername: "",
+  authPassword: "",
+  authHeaderName: "Authorization",
+  authHeaderValue: "",
+};
+
 const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
-const MAX_BODY_BYTES = 256 * 1024; // 256KB per response body in HAR
-const EXTENSION_VERSION = "1.2.0";
+const MAX_BODY_BYTES = 256 * 1024;
+const EXTENSION_VERSION = "1.3.0";
 
 /** @type {Map<number, object>} */
 const activeSessions = new Map();
-/** Keep last HAR after stop so users can still export */
-const lastHarByTab = new Map();
+/** @type {Map<number, object>} last exportable capture after stop */
+const lastCaptureByTab = new Map();
 
-function updateBadge(tabId, isActive) {
-  if (isActive) {
+const LOG_DOMAINS = ["Runtime", "Page", "Log", "DOM", "Performance", "Debugger"];
+const NETWORK_DOMAINS = ["Network"];
+
+function updateBadge(tabId, session) {
+  if (!session) {
+    chrome.action.setBadgeText({ text: "", tabId });
+    return;
+  }
+  if (session.paused) {
+    chrome.action.setBadgeText({ text: "PAUS", tabId });
+    chrome.action.setBadgeBackgroundColor({ color: "#f9e2af", tabId });
+  } else {
     chrome.action.setBadgeText({ text: "REC", tabId });
     chrome.action.setBadgeBackgroundColor({ color: "#e53935", tabId });
-  } else {
-    chrome.action.setBadgeText({ text: "", tabId });
   }
+}
+
+async function loadSettings() {
+  const stored = await chrome.storage.local.get("settings");
+  return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+}
+
+async function saveSettings(partial) {
+  const current = await loadSettings();
+  const next = { ...current, ...partial };
+  await chrome.storage.local.set({ settings: next });
+  return next;
+}
+
+function mcpBaseUrl(settings) {
+  return (settings.mcpUrl || DEFAULT_SETTINGS.mcpUrl).replace(/\/$/, "");
+}
+
+function buildAuthHeaders(settings) {
+  const headers = { "Content-Type": "application/json" };
+  switch (settings.authType) {
+    case "bearer":
+      if (settings.authToken) {
+        headers.Authorization = `Bearer ${settings.authToken}`;
+      }
+      break;
+    case "basic": {
+      const user = settings.authUsername || "";
+      const pass = settings.authPassword || "";
+      headers.Authorization = `Basic ${btoa(`${user}:${pass}`)}`;
+      break;
+    }
+    case "header":
+      if (settings.authHeaderName) {
+        headers[settings.authHeaderName] = settings.authHeaderValue || "";
+      }
+      break;
+    default:
+      break;
+  }
+  return headers;
 }
 
 async function sendToMcpServer(path, method, body) {
   try {
-    const resp = await fetch(`${MCP_SERVER_URL}${path}`, {
+    const settings = await loadSettings();
+    const resp = await fetch(`${mcpBaseUrl(settings)}${path}`, {
       method,
-      headers: { "Content-Type": "application/json" },
+      headers: buildAuthHeaders(settings),
       body: body ? JSON.stringify(body) : undefined,
     });
-    return await resp.json();
+    const text = await resp.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: resp.ok, status: resp.status, body: text };
+    }
   } catch (err) {
-    console.error("[DevTools MCP Logger] Failed to send to MCP server:", err.message);
+    console.error("[DevTools MCP Logger] MCP send failed:", err.message);
     return null;
+  }
+}
+
+async function checkMcpServer() {
+  try {
+    const settings = await loadSettings();
+    const url = `${mcpBaseUrl(settings)}/health`;
+    const resp = await fetch(url, {
+      method: "GET",
+      headers: buildAuthHeaders(settings),
+    });
+    if (!resp.ok) {
+      return { connected: false, status: resp.status, url };
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = { status: "ok" };
+    }
+    return { connected: true, data, url };
+  } catch (err) {
+    return { connected: false, error: err.message };
   }
 }
 
@@ -68,7 +155,7 @@ function stopFlushTimer(tabId) {
 
 function recordEvent(tabId, category, type, data) {
   const session = activeSessions.get(tabId);
-  if (!session) return;
+  if (!session || session.paused) return;
 
   const event = {
     timestamp: new Date().toISOString(),
@@ -78,13 +165,20 @@ function recordEvent(tabId, category, type, data) {
   };
 
   session.eventBuffer.push(event);
-
   if (!session.journal) session.journal = [];
   session.journal.push(event);
 
   if (session.journal.length > 5000) {
     session.journal = session.journal.slice(-4000);
   }
+}
+
+function modeWantsNetwork(mode) {
+  return mode === "network" || mode === "both";
+}
+
+function modeWantsLogs(mode) {
+  return mode === "logs" || mode === "both";
 }
 
 // ─── HAR helpers ───────────────────────────────────────────────────────────────
@@ -154,6 +248,7 @@ function ensureHarEntry(session, requestId) {
       pageref: "page_1",
       _resourceType: undefined,
       _finished: false,
+      _hasResponse: false,
     });
   }
   return session.harPending.get(requestId);
@@ -169,8 +264,7 @@ function applyTimings(entry, timing) {
       timing.connectStart >= 0 && timing.connectEnd >= 0
         ? timing.connectEnd - timing.connectStart
         : -1,
-    ssl:
-      timing.sslStart >= 0 && timing.sslEnd >= 0 ? timing.sslEnd - timing.sslStart : -1,
+    ssl: timing.sslStart >= 0 && timing.sslEnd >= 0 ? timing.sslEnd - timing.sslStart : -1,
     send: safe(timing.sendEnd - timing.sendStart),
     wait:
       timing.sendEnd >= 0 && timing.receiveHeadersStart >= 0
@@ -183,16 +277,9 @@ function applyTimings(entry, timing) {
   };
 }
 
-function finalizeHarEntry(session, requestId) {
-  const entry = session.harPending.get(requestId);
-  if (!entry || entry._finished) return;
-  entry._finished = true;
-
-  if (entry.monotime != null && entry._endMonotime != null) {
-    entry.time = Math.max(0, (entry._endMonotime - entry.monotime) * 1000);
-  }
-
+function toHarEntry(entry) {
   const harEntry = {
+    _requestId: entry.requestId,
     startedDateTime: entry.startedDateTime,
     time: entry.time || 0,
     request: entry.request,
@@ -202,22 +289,59 @@ function finalizeHarEntry(session, requestId) {
       httpVersion: entry.response.httpVersion,
       cookies: entry.response.cookies,
       headers: entry.response.headers,
-      content: entry.response.content,
+      content: {
+        size: entry.response.content.size || 0,
+        mimeType: entry.response.content.mimeType || "",
+      },
       redirectURL: entry.response.redirectURL || "",
       headersSize: entry.response.headersSize,
       bodySize: entry.response.bodySize,
     },
-    cache: entry.cache,
+    cache: entry.cache || {},
     timings: entry.timings,
-    pageref: entry.pageref,
+    pageref: entry.pageref || "page_1",
   };
+  if (entry.response.content.text != null) {
+    harEntry.response.content.text = entry.response.content.text;
+  }
+  if (entry.response.content.encoding) {
+    harEntry.response.content.encoding = entry.response.content.encoding;
+  }
+  if (entry.response.content.comment) {
+    harEntry.response.content.comment = entry.response.content.comment;
+  }
   if (entry.serverIPAddress) harEntry.serverIPAddress = entry.serverIPAddress;
   if (entry.connection) harEntry.connection = entry.connection;
   if (entry._resourceType) harEntry._resourceType = entry._resourceType;
   if (entry.response._error) harEntry.response._error = entry.response._error;
+  return harEntry;
+}
 
-  session.harEntries.push(harEntry);
+function patchHarEntryBody(session, requestId, content) {
+  const target = session.harEntries.find((e) => e._requestId === requestId);
+  if (!target) return;
+  if (content.text != null) target.response.content.text = content.text;
+  if (content.encoding) target.response.content.encoding = content.encoding;
+  if (content.comment) target.response.content.comment = content.comment;
+  if (content.size) target.response.content.size = content.size;
+}
+
+function finalizeHarEntry(session, requestId) {
+  const entry = session.harPending.get(requestId);
+  if (!entry || entry._finished) return;
+  if (!entry.request.url) {
+    session.harPending.delete(requestId);
+    return;
+  }
+  entry._finished = true;
+
+  if (entry.monotime != null && entry._endMonotime != null) {
+    entry.time = Math.max(0, (entry._endMonotime - entry.monotime) * 1000);
+  }
+
+  session.harEntries.push(toHarEntry(entry));
   session.harPending.delete(requestId);
+  session.networkRequestIds.add(requestId);
 
   if (session.harEntries.length > MAX_HAR_ENTRIES) {
     session.harEntries = session.harEntries.slice(-MAX_HAR_ENTRIES);
@@ -234,57 +358,45 @@ async function maybeFetchBody(tabId, requestId, entry) {
     if (!result) return;
     let text = result.body || "";
     const encoding = result.base64Encoded ? "base64" : undefined;
-    // Cap stored body size
-    const byteLen = encoding === "base64"
-      ? Math.floor((text.length * 3) / 4)
-      : new TextEncoder().encode(text).length;
+    const byteLen =
+      encoding === "base64"
+        ? Math.floor((text.length * 3) / 4)
+        : new TextEncoder().encode(text).length;
     if (byteLen > MAX_BODY_BYTES) {
-      text = text.slice(0, encoding === "base64" ? Math.floor((MAX_BODY_BYTES * 4) / 3) : MAX_BODY_BYTES);
+      text = text.slice(
+        0,
+        encoding === "base64" ? Math.floor((MAX_BODY_BYTES * 4) / 3) : MAX_BODY_BYTES
+      );
       entry.response.content.comment = `truncated to ${MAX_BODY_BYTES} bytes`;
     }
     entry.response.content.text = text;
     if (encoding) entry.response.content.encoding = encoding;
     if (!entry.response.content.size) entry.response.content.size = byteLen;
   } catch {
-    // Bodies unavailable for redirects, opaque, or already discarded responses
+    // Bodies unavailable for redirects, opaque, or discarded responses
   }
 }
 
 function buildHar(tabId) {
   const session = activeSessions.get(tabId);
   if (!session) {
-    return lastHarByTab.get(tabId) || {
-      log: {
-        version: "1.2",
-        creator: { name: "DevTools MCP Logger", version: EXTENSION_VERSION },
-        pages: [],
-        entries: [],
-      },
-    };
+    const last = lastCaptureByTab.get(tabId);
+    return (
+      last?.har || {
+        log: {
+          version: "1.2",
+          creator: { name: "DevTools MCP Logger", version: EXTENSION_VERSION },
+          pages: [],
+          entries: [],
+        },
+      }
+    );
   }
 
+  // Include unfinished requests so Export HAR never shows 0 while Network > 0
   const pending = [...session.harPending.values()]
-    .filter((e) => e.request.url)
-    .map((e) => ({
-      startedDateTime: e.startedDateTime,
-      time: e.time || 0,
-      request: e.request,
-      response: {
-        status: e.response.status || 0,
-        statusText: e.response.statusText || "",
-        httpVersion: e.response.httpVersion,
-        cookies: e.response.cookies,
-        headers: e.response.headers,
-        content: e.response.content,
-        redirectURL: e.response.redirectURL || "",
-        headersSize: e.response.headersSize,
-        bodySize: e.response.bodySize,
-      },
-      cache: {},
-      timings: e.timings,
-      pageref: "page_1",
-      _resourceType: e._resourceType,
-    }));
+    .filter((e) => e.request.url && !e._finished)
+    .map((e) => toHarEntry(e));
 
   const entries = [...session.harEntries, ...pending];
   const pageUrl = session.pageUrl || "";
@@ -302,10 +414,7 @@ function buildHar(tabId) {
           startedDateTime: session.startedAt || new Date().toISOString(),
           id: "page_1",
           title: pageTitle,
-          pageTimings: {
-            onContentLoad: -1,
-            onLoad: -1,
-          },
+          pageTimings: { onContentLoad: -1, onLoad: -1 },
           _url: pageUrl,
         },
       ],
@@ -314,17 +423,65 @@ function buildHar(tabId) {
   };
 }
 
+function getJournal(tabId) {
+  const session = activeSessions.get(tabId);
+  if (session) return session.journal || [];
+  return lastCaptureByTab.get(tabId)?.journal || [];
+}
+
+function getHarCount(tabId) {
+  return buildHar(tabId).log.entries.length;
+}
+
+function getNetworkStat(tabId) {
+  const session = activeSessions.get(tabId);
+  if (session) {
+    // Unique request IDs seen (pending + finished)
+    const pending = [...session.harPending.keys()].filter((id) => {
+      const e = session.harPending.get(id);
+      return e?.request?.url;
+    });
+    return new Set([...session.networkRequestIds, ...pending]).size;
+  }
+  return lastCaptureByTab.get(tabId)?.har?.log?.entries?.length || 0;
+}
+
+function snapshotCapture(tabId) {
+  const session = activeSessions.get(tabId);
+  const har = buildHar(tabId);
+  const capture = {
+    har,
+    journal: session ? [...(session.journal || [])] : lastCaptureByTab.get(tabId)?.journal || [],
+    mode: session?.mode || lastCaptureByTab.get(tabId)?.mode || "both",
+    pageUrl: session?.pageUrl || "",
+    pageTitle: session?.pageTitle || "",
+    stoppedAt: new Date().toISOString(),
+  };
+  lastCaptureByTab.set(tabId, capture);
+  chrome.storage.local.set({ [`capture_${tabId}`]: capture }).catch(() => {});
+  return capture;
+}
+
 // ─── Chrome Debugger Event Handler ─────────────────────────────────────────────
 
 function onDebuggerEvent(source, method, params) {
   const tabId = source.tabId;
   const session = activeSessions.get(tabId);
-  if (!session) return;
+  if (!session || session.paused) return;
+
+  const isNetwork = method.startsWith("Network.");
+  if (isNetwork && !modeWantsNetwork(session.mode)) return;
+  if (!isNetwork && !modeWantsLogs(session.mode) && !method.startsWith("Page.frame")) {
+    // Still track main frame URL for HAR page metadata
+    if (method === "Page.frameNavigated" && params.frame?.parentId == null && params.frame?.url) {
+      session.pageUrl = params.frame.url;
+    }
+    if (!modeWantsLogs(session.mode)) return;
+  }
 
   if (method === "Network.requestWillBeSent") {
     const entry = ensureHarEntry(session, params.requestId);
     const req = params.request || {};
-    // Redirect / reuse: keep first wall time, update request
     if (!entry.request.url) {
       entry.startedDateTime = new Date(
         params.wallTime ? params.wallTime * 1000 : Date.now()
@@ -340,14 +497,15 @@ function onDebuggerEvent(source, method, params) {
     entry._resourceType = params.type;
     if (req.postData) {
       entry.request.postData = {
-        mimeType: req.headers?.["Content-Type"] || req.headers?.["content-type"] || "application/octet-stream",
+        mimeType:
+          req.headers?.["Content-Type"] ||
+          req.headers?.["content-type"] ||
+          "application/octet-stream",
         text: req.postData,
       };
       entry.request.bodySize = new TextEncoder().encode(req.postData).length;
     }
-    if (params.redirectResponse) {
-      // Previous hop already got a response; treat as separate completed entry snapshot
-    }
+    session.networkRequestIds.add(params.requestId);
 
     recordEvent(tabId, "network", "request", {
       requestId: params.requestId,
@@ -371,6 +529,9 @@ function onDebuggerEvent(source, method, params) {
     if (res.connectionId != null) entry.connection = String(res.connectionId);
     applyTimings(entry, res.timing);
     entry._resourceType = params.type || entry._resourceType;
+    entry._hasResponse = true;
+    if (!entry.request.url && res.url) entry.request.url = res.url;
+    session.networkRequestIds.add(params.requestId);
 
     recordEvent(tabId, "network", "response", {
       requestId: params.requestId,
@@ -381,18 +542,28 @@ function onDebuggerEvent(source, method, params) {
       mimeType: res.mimeType,
       timing: res.timing,
     });
+  } else if (method === "Network.dataReceived") {
+    const entry = session.harPending.get(params.requestId);
+    if (entry && typeof params.dataLength === "number") {
+      entry.response.content.size =
+        (entry.response.content.size || 0) + params.dataLength;
+    }
   } else if (method === "Network.loadingFinished") {
     const entry = session.harPending.get(params.requestId);
     if (entry) {
       entry._endMonotime = params.timestamp;
       entry.response.bodySize =
         typeof params.encodedDataLength === "number" ? params.encodedDataLength : -1;
-      if (entry.response.content.size === 0 && params.encodedDataLength) {
+      if (!entry.response.content.size && params.encodedDataLength) {
         entry.response.content.size = params.encodedDataLength;
       }
-      // Fetch body asynchronously then finalize
-      maybeFetchBody(tabId, params.requestId, entry).finally(() => {
-        finalizeHarEntry(session, params.requestId);
+      const bodyPromise = maybeFetchBody(tabId, params.requestId, entry);
+      // Finalize immediately so Export HAR count stays in sync with Network
+      finalizeHarEntry(session, params.requestId);
+      bodyPromise.then(() => {
+        if (entry.response.content.text != null) {
+          patchHarEntryBody(session, params.requestId, entry.response.content);
+        }
       });
     }
   } else if (method === "Network.loadingFailed") {
@@ -411,14 +582,13 @@ function onDebuggerEvent(source, method, params) {
       canceled: params.canceled,
       type: params.type,
     });
-    recordEvent(tabId, "error", "network_error", {
-      requestId: params.requestId,
-      errorText: params.errorText,
-    });
-  }
-
-  // Console events
-  else if (method === "Runtime.consoleAPICalled") {
+    if (modeWantsLogs(session.mode)) {
+      recordEvent(tabId, "error", "network_error", {
+        requestId: params.requestId,
+        errorText: params.errorText,
+      });
+    }
+  } else if (method === "Runtime.consoleAPICalled") {
     const args = (params.args || []).map((arg) => {
       if (arg.type === "string") return arg.value;
       if (arg.type === "number") return arg.value;
@@ -451,9 +621,7 @@ function onDebuggerEvent(source, method, params) {
         stackTrace: params.stackTrace?.callFrames,
       });
     }
-  }
-
-  else if (method === "Runtime.exceptionThrown") {
+  } else if (method === "Runtime.exceptionThrown") {
     const ex = params.exceptionDetails;
     recordEvent(tabId, "error", "exception", {
       text: ex?.text,
@@ -468,12 +636,8 @@ function onDebuggerEvent(source, method, params) {
         column: f.columnNumber,
       })),
     });
-  }
-
-  else if (method === "Page.loadEventFired") {
-    recordEvent(tabId, "performance", "page_load", {
-      timestamp: params.timestamp,
-    });
+  } else if (method === "Page.loadEventFired") {
+    recordEvent(tabId, "performance", "page_load", { timestamp: params.timestamp });
   } else if (method === "Page.domContentEventFired") {
     recordEvent(tabId, "performance", "dom_content_loaded", {
       timestamp: params.timestamp,
@@ -493,9 +657,7 @@ function onDebuggerEvent(source, method, params) {
       message: params.message,
       url: params.url,
     });
-  }
-
-  else if (method === "DOM.documentUpdated") {
+  } else if (method === "DOM.documentUpdated") {
     recordEvent(tabId, "dom", "document_updated", {});
   } else if (method === "DOM.childNodeInserted") {
     recordEvent(tabId, "dom", "child_node_inserted", {
@@ -513,9 +675,7 @@ function onDebuggerEvent(source, method, params) {
       name: params.name,
       value: params.value,
     });
-  }
-
-  else if (method === "Debugger.scriptParsed") {
+  } else if (method === "Debugger.scriptParsed") {
     if (params.url && params.url.length > 0) {
       recordEvent(tabId, "source", "script_parsed", {
         scriptId: params.scriptId,
@@ -525,16 +685,12 @@ function onDebuggerEvent(source, method, params) {
         hash: params.hash,
       });
     }
-  }
-
-  else if (method === "Performance.metrics") {
+  } else if (method === "Performance.metrics") {
     recordEvent(tabId, "performance", "metrics", {
       metrics: params.metrics,
       title: params.title,
     });
-  }
-
-  else if (method === "Log.entryAdded") {
+  } else if (method === "Log.entryAdded") {
     const entry = params.entry;
     recordEvent(tabId, entry.level === "error" ? "error" : "console", "log_entry", {
       level: entry.level,
@@ -561,11 +717,50 @@ function simplifyPreview(preview) {
   return preview.description || `[${preview.type}]`;
 }
 
-// ─── Attach / Detach ───────────────────────────────────────────────────────────
+// ─── Attach / Detach / Pause ───────────────────────────────────────────────────
 
-async function attachToTab(tabId) {
+async function enableDomains(tabId, mode) {
+  const cmds = [];
+  if (modeWantsNetwork(mode)) {
+    cmds.push(
+      chrome.debugger.sendCommand({ tabId }, "Network.enable", {
+        maxPostDataSize: MAX_BODY_BYTES,
+        maxResourceBufferSize: MAX_BODY_BYTES,
+        maxTotalBufferSize: MAX_BODY_BYTES * 8,
+      })
+    );
+    // Disable cache so subsequent navigations/XHR are always visible
+    cmds.push(chrome.debugger.sendCommand({ tabId }, "Network.setCacheDisabled", { cacheDisabled: true }));
+  }
+  if (modeWantsLogs(mode)) {
+    cmds.push(
+      chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {}),
+      chrome.debugger.sendCommand({ tabId }, "Page.enable", {}),
+      chrome.debugger.sendCommand({ tabId }, "Log.enable", {}),
+      chrome.debugger.sendCommand({ tabId }, "DOM.enable", {}),
+      chrome.debugger.sendCommand({ tabId }, "Performance.enable", {}),
+      chrome.debugger.sendCommand({ tabId }, "Debugger.enable", {})
+    );
+  } else if (modeWantsNetwork(mode)) {
+    // Need Page for URL / navigation metadata even in network-only
+    cmds.push(chrome.debugger.sendCommand({ tabId }, "Page.enable", {}));
+  }
+  const results = await Promise.allSettled(cmds);
+  const failed = results.filter((r) => r.status === "rejected");
+  if (failed.length) {
+    console.warn(
+      "[DevTools MCP Logger] Some CDP domains failed:",
+      failed.map((f) => f.reason?.message || f.reason)
+    );
+  }
+}
+
+async function attachToTab(tabId, mode = "both") {
+  if (!["logs", "network", "both"].includes(mode)) {
+    return { success: false, error: "Invalid mode" };
+  }
   if (activeSessions.has(tabId)) {
-    return { success: false, error: "Already attached to this tab" };
+    return { success: false, error: "Already recording on this tab" };
   }
 
   try {
@@ -586,60 +781,50 @@ async function attachToTab(tabId) {
 
   activeSessions.set(tabId, {
     attached: true,
+    mode,
+    paused: false,
     eventBuffer: [],
     journal: [],
     flushTimer: null,
     harPending: new Map(),
     harEntries: [],
+    networkRequestIds: new Set(),
     startedAt: new Date().toISOString(),
     pageUrl,
     pageTitle,
   });
 
-  try {
-    await Promise.all([
-      chrome.debugger.sendCommand({ tabId }, "Network.enable", {
-        maxPostDataSize: MAX_BODY_BYTES,
-      }),
-      chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {}),
-      chrome.debugger.sendCommand({ tabId }, "Page.enable", {}),
-      chrome.debugger.sendCommand({ tabId }, "Log.enable", {}),
-      chrome.debugger.sendCommand({ tabId }, "DOM.enable", {}),
-      chrome.debugger.sendCommand({ tabId }, "Performance.enable", {}),
-      chrome.debugger.sendCommand({ tabId }, "Debugger.enable", {}),
-    ]);
-  } catch (err) {
-    console.warn("[DevTools MCP Logger] Some CDP domains failed to enable:", err.message);
-  }
+  await enableDomains(tabId, mode);
 
   try {
     await sendToMcpServer("/meta", "POST", {
       tabId: String(tabId),
       url: pageUrl,
       title: pageTitle,
+      mode,
     });
   } catch {
     // ignore
   }
 
   startFlushTimer(tabId);
-  updateBadge(tabId, true);
+  updateBadge(tabId, activeSessions.get(tabId));
 
+  const modeLabel =
+    mode === "logs" ? "logs" : mode === "network" ? "network traffic" : "logs + network";
   recordEvent(tabId, "console", "info", {
-    text: "DevTools MCP Logger activated - recording activity & HAR network traffic",
+    text: `DevTools MCP Logger activated — recording ${modeLabel}`,
     level: "info",
   });
 
-  return { success: true };
+  return { success: true, mode };
 }
 
 async function detachFromTab(tabId) {
   const session = activeSessions.get(tabId);
-  if (!session) return;
+  if (!session) return { success: true };
 
-  // Snapshot HAR before tearing down so export still works after stop
-  lastHarByTab.set(tabId, buildHar(tabId));
-
+  snapshotCapture(tabId);
   stopFlushTimer(tabId);
   await flushEvents(tabId);
   await sendToMcpServer(`/session/${tabId}`, "DELETE");
@@ -651,7 +836,136 @@ async function detachFromTab(tabId) {
   }
 
   activeSessions.delete(tabId);
-  updateBadge(tabId, false);
+  updateBadge(tabId, null);
+  return { success: true };
+}
+
+function setPaused(tabId, paused) {
+  const session = activeSessions.get(tabId);
+  if (!session) return { success: false, error: "Not recording" };
+  session.paused = !!paused;
+  updateBadge(tabId, session);
+  if (!paused) {
+    recordEvent(tabId, "console", "info", {
+      text: "Recording resumed",
+      level: "info",
+    });
+  }
+  return { success: true, paused: session.paused, mode: session.mode };
+}
+
+function buildExportText(tabId, format) {
+  const journal = getJournal(tabId);
+  const har = buildHar(tabId);
+  const session = activeSessions.get(tabId);
+  const last = lastCaptureByTab.get(tabId);
+  const pageUrl = session?.pageUrl || last?.pageUrl || har.log.pages?.[0]?._url || "";
+  const pageTitle = session?.pageTitle || last?.pageTitle || har.log.pages?.[0]?.title || "";
+  const stamp = new Date().toISOString();
+
+  if (format === "har") {
+    const clean = JSON.parse(JSON.stringify(har));
+    for (const e of clean.log.entries || []) {
+      delete e._requestId;
+    }
+    return {
+      filename: `devtools-mcp-${stamp.replace(/[:.]/g, "-")}.har`,
+      mime: "application/json",
+      content: JSON.stringify(clean, null, 2),
+      entryCount: clean.log.entries.length,
+    };
+  }
+
+  const lines = [];
+  if (format === "md") {
+    lines.push(`# DevTools MCP Logger export`);
+    lines.push("");
+    lines.push(`- **Exported:** ${stamp}`);
+    lines.push(`- **Page:** ${pageTitle}`);
+    lines.push(`- **URL:** ${pageUrl}`);
+    lines.push(`- **HAR entries:** ${har.log.entries.length}`);
+    lines.push(`- **Journal events:** ${journal.length}`);
+    lines.push("");
+    if (har.log.entries.length) {
+      lines.push(`## Network (${har.log.entries.length})`);
+      lines.push("");
+      for (const e of har.log.entries) {
+        const status = e.response?.status ?? "?";
+        const method = e.request?.method || "GET";
+        const url = e.request?.url || "";
+        const ms = typeof e.time === "number" ? `${Math.round(e.time)}ms` : "";
+        lines.push(`- \`${method}\` ${status} ${url} ${ms}`.trim());
+      }
+      lines.push("");
+    }
+    lines.push(`## Journal (${journal.length})`);
+    lines.push("");
+    for (const e of journal) {
+      const summary = summarizeForExport(e);
+      lines.push(`- **[${e.timestamp}]** \`${e.category}/${e.type}\` — ${summary}`);
+    }
+  } else {
+    lines.push(`DevTools MCP Logger export`);
+    lines.push(`Exported: ${stamp}`);
+    lines.push(`Page: ${pageTitle}`);
+    lines.push(`URL: ${pageUrl}`);
+    lines.push(`HAR entries: ${har.log.entries.length}`);
+    lines.push(`Journal events: ${journal.length}`);
+    lines.push("");
+    lines.push("--- Network ---");
+    for (const e of har.log.entries) {
+      lines.push(
+        `${e.request?.method || "GET"} ${e.response?.status ?? "?"} ${e.request?.url || ""}`
+      );
+    }
+    lines.push("");
+    lines.push("--- Journal ---");
+    for (const e of journal) {
+      lines.push(`[${e.timestamp}] [${e.category}] ${e.type}: ${summarizeForExport(e)}`);
+    }
+  }
+
+  const ext = format === "md" ? "md" : "txt";
+  return {
+    filename: `devtools-mcp-${stamp.replace(/[:.]/g, "-")}.${ext}`,
+    mime: format === "md" ? "text/markdown" : "text/plain",
+    content: lines.join("\n"),
+    entryCount: journal.length + har.log.entries.length,
+  };
+}
+
+function summarizeForExport(entry) {
+  const d = entry.data || {};
+  if (entry.category === "network") {
+    if (entry.type === "request") return `${d.method || "GET"} ${d.url || ""}`;
+    if (entry.type === "response") return `${d.status} ${d.url || ""}`;
+    if (entry.type === "loading_failed") return `FAILED: ${d.errorText || ""}`;
+  }
+  if (entry.category === "console" || entry.category === "error") {
+    return d.text || d.description || d.errorText || JSON.stringify(d);
+  }
+  if (entry.category === "dom" && entry.type === "frame_navigated") return d.url || "";
+  try {
+    return JSON.stringify(d).slice(0, 200);
+  } catch {
+    return "";
+  }
+}
+
+async function ensureHostPermission(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname === "127.0.0.1" || u.hostname === "localhost") {
+      return { granted: true };
+    }
+    const origin = `${u.protocol}//${u.host}/*`;
+    const has = await chrome.permissions.contains({ origins: [origin] });
+    if (has) return { granted: true };
+    const granted = await chrome.permissions.request({ origins: [origin] });
+    return { granted, origin };
+  } catch (err) {
+    return { granted: false, error: err.message };
+  }
 }
 
 chrome.debugger.onEvent.addListener(onDebuggerEvent);
@@ -659,22 +973,19 @@ chrome.debugger.onEvent.addListener(onDebuggerEvent);
 chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
   if (activeSessions.has(tabId)) {
-    recordEvent(tabId, "console", "info", {
-      text: `Debugger detached: ${reason}`,
-      level: "info",
-    });
-    lastHarByTab.set(tabId, buildHar(tabId));
+    snapshotCapture(tabId);
     flushEvents(tabId).then(() => {
       sendToMcpServer(`/session/${tabId}`, "DELETE");
       stopFlushTimer(tabId);
       activeSessions.delete(tabId);
-      updateBadge(tabId, false);
+      updateBadge(tabId, null);
     });
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (activeSessions.has(tabId)) {
+    snapshotCapture(tabId);
     flushEvents(tabId).then(() => {
       sendToMcpServer(`/session/${tabId}`, "DELETE");
       stopFlushTimer(tabId);
@@ -692,36 +1003,60 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       tabId: String(tabId),
       url: changeInfo.url,
       title: changeInfo.title || session.pageTitle || "",
+      mode: session.mode,
     });
   }
   if (changeInfo.title) session.pageTitle = changeInfo.title;
 });
 
+// Restore last captures after service worker restarts (export after stop)
+chrome.storage.local.get(null).then((all) => {
+  for (const [key, value] of Object.entries(all || {})) {
+    if (!key.startsWith("capture_") || !value?.har) continue;
+    const tabId = Number(key.slice("capture_".length));
+    if (!Number.isNaN(tabId)) lastCaptureByTab.set(tabId, value);
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "activate") {
-    attachToTab(msg.tabId).then(sendResponse);
+    attachToTab(msg.tabId, msg.mode || "both").then(sendResponse);
     return true;
   }
-  if (msg.action === "deactivate") {
-    detachFromTab(msg.tabId).then(() => sendResponse({ success: true }));
+  if (msg.action === "deactivate" || msg.action === "stop") {
+    detachFromTab(msg.tabId).then(sendResponse);
     return true;
+  }
+  if (msg.action === "pause") {
+    sendResponse(setPaused(msg.tabId, true));
+    return false;
+  }
+  if (msg.action === "resume") {
+    sendResponse(setPaused(msg.tabId, false));
+    return false;
   }
   if (msg.action === "getStatus") {
     const session = activeSessions.get(msg.tabId);
-    const har = buildHar(msg.tabId);
     sendResponse({
       active: !!session,
-      harCount: har.log.entries.length,
+      paused: !!session?.paused,
+      mode: session?.mode || null,
+      harCount: getHarCount(msg.tabId),
+      networkCount: getNetworkStat(msg.tabId),
+      version: EXTENSION_VERSION,
     });
     return false;
   }
   if (msg.action === "getJournal") {
     const session = activeSessions.get(msg.tabId);
-    const har = buildHar(msg.tabId);
+    const journal = getJournal(msg.tabId);
     sendResponse({
-      journal: session?.journal || [],
+      journal,
       active: !!session,
-      harCount: har.log.entries.length,
+      paused: !!session?.paused,
+      mode: session?.mode || lastCaptureByTab.get(msg.tabId)?.mode || null,
+      harCount: getHarCount(msg.tabId),
+      networkCount: getNetworkStat(msg.tabId),
     });
     return false;
   }
@@ -734,13 +1069,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
     return false;
   }
+  if (msg.action === "export") {
+    const format = msg.format || "har";
+    try {
+      const result = buildExportText(msg.tabId, format);
+      sendResponse({ success: true, ...result });
+    } catch (err) {
+      sendResponse({ success: false, error: err.message });
+    }
+    return false;
+  }
   if (msg.action === "clearHar") {
     const session = activeSessions.get(msg.tabId);
     if (session) {
       session.harEntries = [];
       session.harPending.clear();
+      session.networkRequestIds.clear();
     }
-    lastHarByTab.delete(msg.tabId);
+    lastCaptureByTab.delete(msg.tabId);
+    chrome.storage.local.remove(`capture_${msg.tabId}`);
     sendResponse({ success: true });
     return false;
   }
@@ -749,10 +1096,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.action === "checkMcpServer") {
-    fetch(`${MCP_SERVER_URL}/health`)
-      .then((r) => r.json())
-      .then((data) => sendResponse({ connected: true, data }))
-      .catch(() => sendResponse({ connected: false }));
+    checkMcpServer().then(sendResponse);
+    return true;
+  }
+  if (msg.action === "getSettings") {
+    loadSettings().then(sendResponse);
+    return true;
+  }
+  if (msg.action === "saveSettings") {
+    (async () => {
+      const next = { ...DEFAULT_SETTINGS, ...(msg.settings || {}) };
+      const perm = await ensureHostPermission(next.mcpUrl);
+      if (!perm.granted) {
+        sendResponse({
+          success: false,
+          error: perm.error || "Host permission denied for MCP endpoint",
+          permission: perm,
+        });
+        return;
+      }
+      const saved = await saveSettings(next);
+      sendResponse({ success: true, settings: saved });
+    })();
     return true;
   }
 });

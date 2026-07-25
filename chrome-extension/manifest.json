@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DevTools MCP Logger",
-  "description": "Record network traffic to HAR, plus console/errors/DOM via CDP. Export HAR or send activity to a local MCP server for AI assistants.",
-  "version": "1.2.0",
+  "description": "Record logs and/or network traffic via CDP. Export HAR, Markdown, or text. Optional MCP endpoint with auth.",
+  "version": "1.3.0",
   "permissions": [
     "debugger",
     "activeTab",
@@ -10,7 +10,12 @@
     "storage"
   ],
   "host_permissions": [
-    "http://127.0.0.1:9223/*"
+    "http://127.0.0.1:9223/*",
+    "http://localhost:9223/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"

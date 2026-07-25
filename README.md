@@ -21,26 +21,25 @@ A Chrome extension + MCP server that captures browser activity (network requests
 
 ## Features
 
-### Chrome Extension
-- One-click activation per tab (click the extension icon → "Activate")
+### Chrome Extension (v1.3.0)
+- **Three recording modes** per tab:
+  - **Logs** — console, errors, DOM, performance, sources
+  - **Network** — HTTP traffic only (HAR-ready)
+  - **Both** — logs + network
+- **Pause / Resume / Stop** while attached (pause keeps debugger attached)
 - Real-time capture of:
-  - **Network requests** (URLs, methods, status codes, headers, timing, response bodies when available)
+  - **Network requests** (URLs, methods, status codes, headers, timing, bodies up to 256KB)
   - **Console output** (log, warn, error, info with stack traces)
   - **JavaScript errors** & exceptions
-  - **DOM mutations** (node insertions, removals, attribute changes)
-  - **Performance metrics** (page load, DOMContentLoaded, etc.)
-  - **Script sources** parsed by the browser
-- **HAR 1.2 export** — click **Export HAR** in the popup or Journal to download a `.har` file
-- **Recording indicator** (red "REC" badge) on active tabs
-- **Log Journal** window with:
-  - Category filtering (errors, network, console, DOM, performance, sources)
-  - Full search across all logs
-  - Copy all as text or JSON
-  - HAR export
-  - Per-entry copy button
-  - Auto-scroll with manual override
-- Works offline for HAR export — the local MCP server is optional
-- Auto-cleanup on page close or deactivation
+  - **DOM mutations**, performance metrics, script sources
+- **Export** capture as **HAR**, **Markdown (.md)**, or **Text (.txt)** (works offline / after stop)
+- **MCP endpoint configuration** (⚙ in popup):
+  - Custom URL (localhost or remote)
+  - Auth: none, Bearer token, Basic, or custom header
+  - Host permission requested for non-localhost endpoints
+- **Recording indicator** — red `REC` badge, yellow `PAUS` when paused
+- **Log Journal** window with filters, search, copy, and multi-format export
+- MCP server is optional — local recording/export works without it
 
 ### MCP Server
 - Exposes tools for GitHub Copilot:
@@ -87,6 +86,7 @@ The MCP server is already configured in `~/.config/Code/User/mcp.json`. If you n
 2. Enable "Developer mode" (toggle in top right)
 3. Click "Load unpacked"
 4. Select the `chrome-extension/` folder from this project
+5. Click **Reload** after pulling updates
 
 ### 4. Quick Launch (Alternative)
 
@@ -98,14 +98,13 @@ This starts the MCP server and launches Chrome with the extension pre-loaded.
 
 ## Usage
 
-1. **Start the MCP server**: It starts automatically when GitHub Copilot connects to it via VS Code
-2. **Navigate to any page** in Chrome
-3. **Click the extension icon** in the toolbar
-4. **Click "Activate"** to start recording
-5. **Interact with the page** - all activity is captured
-6. **In VS Code**, open GitHub Copilot Chat and add context from the `chrome-devtools` MCP
-7. **Ask Copilot** about errors, network issues, or page behavior - it has full context!
-8. **Click "Deactivate"** or close the tab to stop and clean up
+1. Optionally start the MCP server (`node mcp-server/server.js`) or configure a remote endpoint under ⚙
+2. Open any page → click the extension icon
+3. Choose **Logs**, **Network**, or **Both**
+4. Browse / interact — use **Pause** to hold or **Stop** to detach
+5. **Export** as HAR / Markdown / Text (also available from the Journal)
+6. In VS Code, query the `chrome-devtools` MCP if the server is running
+
 
 ## Use with GitHub Copilot
 

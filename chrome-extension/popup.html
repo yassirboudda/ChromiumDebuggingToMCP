@@ -9,7 +9,7 @@
   <div class="container">
     <div class="header">
       <div class="logo">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
           <circle cx="12" cy="12" r="10" stroke="#4FC3F7" stroke-width="2"/>
           <circle cx="12" cy="12" r="4" fill="#4FC3F7"/>
           <line x1="12" y1="2" x2="12" y2="6" stroke="#4FC3F7" stroke-width="2"/>
@@ -19,32 +19,109 @@
         </svg>
         <span class="title">DevTools MCP Logger</span>
       </div>
-      <div id="server-status" class="status-dot disconnected" title="MCP Server status"></div>
+      <div class="header-actions">
+        <div id="server-status" class="status-dot disconnected" title="MCP Server status"></div>
+        <button id="settings-btn" class="icon-btn" title="Configuration" aria-label="Configuration">⚙</button>
+      </div>
     </div>
 
     <div id="server-warning" class="warning hidden">
-      <span>⚠ MCP server not running</span>
-      <small>Start it with: <code>node server.js</code> in mcp-server/</small>
+      <span>⚠ MCP server unreachable</span>
+      <small>Recording still works offline. Configure endpoint under ⚙ or start local <code>node server.js</code>.</small>
+    </div>
+
+    <div id="settings-panel" class="settings-panel hidden">
+      <h3>MCP endpoint</h3>
+      <label class="field">
+        <span>URL</span>
+        <input id="mcp-url" type="url" placeholder="http://127.0.0.1:9223" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>Auth</span>
+        <select id="auth-type">
+          <option value="none">None</option>
+          <option value="bearer">Bearer token</option>
+          <option value="basic">Basic (username / password)</option>
+          <option value="header">Custom header</option>
+        </select>
+      </label>
+      <div id="auth-bearer" class="auth-fields hidden">
+        <label class="field">
+          <span>Token</span>
+          <input id="auth-token" type="password" placeholder="Access token" autocomplete="off">
+        </label>
+      </div>
+      <div id="auth-basic" class="auth-fields hidden">
+        <label class="field">
+          <span>Username</span>
+          <input id="auth-username" type="text" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="auth-password" type="password" autocomplete="off">
+        </label>
+      </div>
+      <div id="auth-header" class="auth-fields hidden">
+        <label class="field">
+          <span>Header name</span>
+          <input id="auth-header-name" type="text" placeholder="Authorization" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Header value</span>
+          <input id="auth-header-value" type="password" placeholder="Bearer …" autocomplete="off">
+        </label>
+      </div>
+      <p class="settings-hint">Credentials stay in local extension storage. Non-localhost URLs need host permission.</p>
+      <div class="settings-actions">
+        <button id="settings-save" class="btn btn-activate">Save</button>
+        <button id="settings-test" class="btn btn-secondary">Test</button>
+      </div>
+      <div id="settings-msg" class="settings-msg"></div>
     </div>
 
     <div class="tab-info">
       <div id="tab-url" class="tab-url">Loading...</div>
+      <div id="session-label" class="session-label hidden"></div>
     </div>
 
-    <div class="controls">
-      <button id="toggle-btn" class="btn btn-activate" disabled>
-        <span class="btn-icon">●</span>
-        <span id="toggle-text">Activate</span>
+    <div id="idle-controls" class="mode-grid">
+      <button id="btn-logs" class="btn btn-mode" data-mode="logs" disabled>
+        <span class="mode-title">Logs</span>
+        <span class="mode-sub">Console · errors · DOM</span>
       </button>
-      <button id="journal-btn" class="btn btn-secondary" title="Open Log Journal">
-        <span>📋 Journal</span>
+      <button id="btn-network" class="btn btn-mode" data-mode="network" disabled>
+        <span class="mode-title">Network</span>
+        <span class="mode-sub">Traffic → HAR</span>
+      </button>
+      <button id="btn-both" class="btn btn-mode btn-mode-primary" data-mode="both" disabled>
+        <span class="mode-title">Both</span>
+        <span class="mode-sub">Logs + network</span>
+      </button>
+    </div>
+
+    <div id="active-controls" class="controls hidden">
+      <button id="pause-btn" class="btn btn-pause">
+        <span id="pause-text">Pause</span>
+      </button>
+      <button id="stop-btn" class="btn btn-deactivate">
+        <span>Stop</span>
       </button>
     </div>
 
     <div class="controls controls-secondary">
-      <button id="har-btn" class="btn btn-secondary" title="Export recorded network traffic as HAR" disabled>
-        <span>⬇ Export HAR</span>
+      <button id="journal-btn" class="btn btn-secondary" title="Open Log Journal">
+        <span>Journal</span>
       </button>
+      <div class="export-wrap">
+        <button id="export-btn" class="btn btn-secondary" title="Export capture">
+          <span>Export ▾</span>
+        </button>
+        <div id="export-menu" class="export-menu hidden">
+          <button data-format="har">HAR (.har)</button>
+          <button data-format="md">Markdown (.md)</button>
+          <button data-format="txt">Text (.txt)</button>
+        </div>
+      </div>
       <span id="har-count" class="har-count">0 requests</span>
     </div>
 
@@ -68,7 +145,7 @@
     </div>
 
     <div class="footer">
-      <small>HAR export works offline · MCP server optional</small>
+      <small>v1.3.0 · Export works offline · MCP optional</small>
     </div>
   </div>
 
