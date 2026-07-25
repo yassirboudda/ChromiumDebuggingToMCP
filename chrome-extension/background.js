@@ -20,15 +20,13 @@ const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.3.0";
+const EXTENSION_VERSION = "1.3.1";
+const LAST_SESSION_KEY = "lastSession";
 
 /** @type {Map<number, object>} */
 const activeSessions = new Map();
-/** @type {Map<number, object>} last exportable capture after stop */
-const lastCaptureByTab = new Map();
-
-const LOG_DOMAINS = ["Runtime", "Page", "Log", "DOM", "Performance", "Debugger"];
-const NETWORK_DOMAINS = ["Network"];
+/** Single saved capture after Stop (replaced on each new recording) */
+let lastSession = null;
 
 function updateBadge(tabId, session) {
   if (!session) {
@@ -380,9 +378,8 @@ async function maybeFetchBody(tabId, requestId, entry) {
 function buildHar(tabId) {
   const session = activeSessions.get(tabId);
   if (!session) {
-    const last = lastCaptureByTab.get(tabId);
     return (
-      last?.har || {
+      lastSession?.har || {
         log: {
           version: "1.2",
           creator: { name: "DevTools MCP Logger", version: EXTENSION_VERSION },
@@ -426,7 +423,7 @@ function buildHar(tabId) {
 function getJournal(tabId) {
   const session = activeSessions.get(tabId);
   if (session) return session.journal || [];
-  return lastCaptureByTab.get(tabId)?.journal || [];
+  return lastSession?.journal || [];
 }
 
 function getHarCount(tabId) {
@@ -436,29 +433,98 @@ function getHarCount(tabId) {
 function getNetworkStat(tabId) {
   const session = activeSessions.get(tabId);
   if (session) {
-    // Unique request IDs seen (pending + finished)
     const pending = [...session.harPending.keys()].filter((id) => {
       const e = session.harPending.get(id);
       return e?.request?.url;
     });
     return new Set([...session.networkRequestIds, ...pending]).size;
   }
-  return lastCaptureByTab.get(tabId)?.har?.log?.entries?.length || 0;
+  return lastSession?.har?.log?.entries?.length || 0;
+}
+
+function compactHarForStorage(har) {
+  const clone = JSON.parse(JSON.stringify(har || { log: { entries: [] } }));
+  for (const e of clone.log?.entries || []) {
+    delete e._requestId;
+    if (e.response?.content) {
+      // Drop bodies to keep a single last-session small
+      delete e.response.content.text;
+      delete e.response.content.encoding;
+    }
+    if (e.request?.postData?.text && e.request.postData.text.length > 2048) {
+      e.request.postData.text = e.request.postData.text.slice(0, 2048);
+      e.request.postData.comment = "truncated for storage";
+    }
+  }
+  return clone;
+}
+
+function compactJournalForStorage(journal) {
+  const list = Array.isArray(journal) ? journal : [];
+  // Keep last 2000 events max in stored session
+  return list.slice(-2000).map((e) => {
+    const data = e.data || {};
+    // Drop bulky nested headers/stack from stored copy when huge
+    const slim = { ...data };
+    if (slim.headers && typeof slim.headers === "object") {
+      const keys = Object.keys(slim.headers);
+      if (keys.length > 40) slim.headers = { _truncated: true, count: keys.length };
+    }
+    if (Array.isArray(slim.stackTrace) && slim.stackTrace.length > 10) {
+      slim.stackTrace = slim.stackTrace.slice(0, 10);
+    }
+    return { timestamp: e.timestamp, type: e.type, category: e.category, data: slim };
+  });
+}
+
+async function clearStoredSessions() {
+  const all = await chrome.storage.local.get(null);
+  const remove = Object.keys(all || {}).filter(
+    (k) => k === LAST_SESSION_KEY || k.startsWith("capture_")
+  );
+  if (remove.length) await chrome.storage.local.remove(remove);
+}
+
+async function saveLastSession(capture) {
+  lastSession = capture;
+  try {
+    await clearStoredSessions();
+    await chrome.storage.local.set({
+      [LAST_SESSION_KEY]: {
+        ...capture,
+        har: compactHarForStorage(capture.har),
+        journal: compactJournalForStorage(capture.journal),
+      },
+    });
+  } catch (err) {
+    console.warn("[DevTools MCP Logger] Failed to persist last session:", err.message);
+  }
+  return capture;
 }
 
 function snapshotCapture(tabId) {
   const session = activeSessions.get(tabId);
   const har = buildHar(tabId);
   const capture = {
+    tabId,
     har,
-    journal: session ? [...(session.journal || [])] : lastCaptureByTab.get(tabId)?.journal || [],
-    mode: session?.mode || lastCaptureByTab.get(tabId)?.mode || "both",
-    pageUrl: session?.pageUrl || "",
-    pageTitle: session?.pageTitle || "",
+    journal: session ? [...(session.journal || [])] : lastSession?.journal || [],
+    mode: session?.mode || lastSession?.mode || "both",
+    pageUrl: session?.pageUrl || lastSession?.pageUrl || "",
+    pageTitle: session?.pageTitle || lastSession?.pageTitle || "",
     stoppedAt: new Date().toISOString(),
+    stats: session
+      ? {
+          logs: (session.journal || []).length,
+          errors: (session.journal || []).filter((e) => e.category === "error").length,
+          network: getNetworkStat(tabId),
+          console: (session.journal || []).filter((e) => e.category === "console").length,
+          har: har.log.entries.length,
+        }
+      : lastSession?.stats || null,
   };
-  lastCaptureByTab.set(tabId, capture);
-  chrome.storage.local.set({ [`capture_${tabId}`]: capture }).catch(() => {});
+  // Fire-and-forget persist (only one last session)
+  saveLastSession(capture);
   return capture;
 }
 
@@ -763,6 +829,10 @@ async function attachToTab(tabId, mode = "both") {
     return { success: false, error: "Already recording on this tab" };
   }
 
+  // New recording replaces any previous saved session
+  lastSession = null;
+  await clearStoredSessions();
+
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
   } catch (err) {
@@ -822,9 +892,16 @@ async function attachToTab(tabId, mode = "both") {
 
 async function detachFromTab(tabId) {
   const session = activeSessions.get(tabId);
-  if (!session) return { success: true };
+  if (!session) {
+    return {
+      success: true,
+      saved: !!lastSession,
+      harCount: lastSession?.har?.log?.entries?.length || 0,
+      stats: lastSession?.stats || null,
+    };
+  }
 
-  snapshotCapture(tabId);
+  const capture = snapshotCapture(tabId);
   stopFlushTimer(tabId);
   await flushEvents(tabId);
   await sendToMcpServer(`/session/${tabId}`, "DELETE");
@@ -837,30 +914,50 @@ async function detachFromTab(tabId) {
 
   activeSessions.delete(tabId);
   updateBadge(tabId, null);
-  return { success: true };
+  return {
+    success: true,
+    saved: true,
+    harCount: capture.har?.log?.entries?.length || 0,
+    stats: capture.stats,
+    mode: capture.mode,
+  };
 }
 
 function setPaused(tabId, paused) {
   const session = activeSessions.get(tabId);
-  if (!session) return { success: false, error: "Not recording" };
-  session.paused = !!paused;
-  updateBadge(tabId, session);
-  if (!paused) {
+  if (!session) return { success: false, error: "Not recording", paused: false };
+
+  const next = !!paused;
+  if (next === session.paused) {
+    return { success: true, paused: session.paused, mode: session.mode, active: true };
+  }
+
+  if (next) {
+    // Log pause marker while still recording, then freeze
+    recordEvent(tabId, "console", "info", {
+      text: "Recording paused",
+      level: "info",
+    });
+    session.paused = true;
+  } else {
+    session.paused = false;
     recordEvent(tabId, "console", "info", {
       text: "Recording resumed",
       level: "info",
     });
   }
-  return { success: true, paused: session.paused, mode: session.mode };
+
+  updateBadge(tabId, session);
+  return { success: true, paused: session.paused, mode: session.mode, active: true };
 }
 
 function buildExportText(tabId, format) {
   const journal = getJournal(tabId);
   const har = buildHar(tabId);
   const session = activeSessions.get(tabId);
-  const last = lastCaptureByTab.get(tabId);
-  const pageUrl = session?.pageUrl || last?.pageUrl || har.log.pages?.[0]?._url || "";
-  const pageTitle = session?.pageTitle || last?.pageTitle || har.log.pages?.[0]?.title || "";
+  const meta = session || lastSession || {};
+  const pageUrl = meta.pageUrl || har.log.pages?.[0]?._url || "";
+  const pageTitle = meta.pageTitle || har.log.pages?.[0]?.title || "";
   const stamp = new Date().toISOString();
 
   if (format === "har") {
@@ -932,6 +1029,50 @@ function buildExportText(tabId, format) {
     content: lines.join("\n"),
     entryCount: journal.length + har.log.entries.length,
   };
+}
+
+async function downloadExport(tabId, format) {
+  const result = buildExportText(tabId, format);
+  if (format === "har" && result.entryCount === 0) {
+    return {
+      success: false,
+      error: "No network requests recorded. Use Network or Both, then browse before exporting HAR.",
+    };
+  }
+  if ((format === "md" || format === "txt") && result.entryCount === 0) {
+    return { success: false, error: "Nothing to export. Record a session first." };
+  }
+
+  const blob = new Blob([result.content], { type: result.mime });
+  const url = URL.createObjectURL(blob);
+  try {
+    const downloadId = await chrome.downloads.download({
+      url,
+      filename: result.filename,
+      saveAs: true,
+      conflictAction: "uniquify",
+    });
+    return {
+      success: true,
+      downloadId,
+      filename: result.filename,
+      entryCount: result.entryCount,
+    };
+  } catch (err) {
+    // Fallback: return content only if small enough (< ~3MB)
+    if (result.content.length < 3_000_000) {
+      return { success: true, ...result, via: "message" };
+    }
+    return { success: false, error: err.message || "Download failed" };
+  } finally {
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 60_000);
+  }
 }
 
 function summarizeForExport(entry) {
@@ -1009,12 +1150,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.title) session.pageTitle = changeInfo.title;
 });
 
-// Restore last captures after service worker restarts (export after stop)
-chrome.storage.local.get(null).then((all) => {
-  for (const [key, value] of Object.entries(all || {})) {
-    if (!key.startsWith("capture_") || !value?.har) continue;
-    const tabId = Number(key.slice("capture_".length));
-    if (!Number.isNaN(tabId)) lastCaptureByTab.set(tabId, value);
+// Restore single last session after service worker restarts
+chrome.storage.local.get([LAST_SESSION_KEY]).then((stored) => {
+  if (stored?.[LAST_SESSION_KEY]?.har || stored?.[LAST_SESSION_KEY]?.journal) {
+    lastSession = stored[LAST_SESSION_KEY];
   }
 });
 
@@ -1037,26 +1176,64 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.action === "getStatus") {
     const session = activeSessions.get(msg.tabId);
+    const journal = getJournal(msg.tabId);
     sendResponse({
       active: !!session,
       paused: !!session?.paused,
-      mode: session?.mode || null,
+      mode: session?.mode || lastSession?.mode || null,
       harCount: getHarCount(msg.tabId),
       networkCount: getNetworkStat(msg.tabId),
+      hasLastSession: !!lastSession && !session,
+      lastSessionAt: lastSession?.stoppedAt || null,
+      stats: session
+        ? {
+            logs: journal.length,
+            errors: journal.filter((e) => e.category === "error").length,
+            network: getNetworkStat(msg.tabId),
+            console: journal.filter((e) => e.category === "console").length,
+            har: getHarCount(msg.tabId),
+          }
+        : lastSession?.stats || {
+            logs: journal.length,
+            errors: journal.filter((e) => e.category === "error").length,
+            network: getNetworkStat(msg.tabId),
+            console: journal.filter((e) => e.category === "console").length,
+            har: getHarCount(msg.tabId),
+          },
       version: EXTENSION_VERSION,
     });
     return false;
   }
   if (msg.action === "getJournal") {
     const session = activeSessions.get(msg.tabId);
+    // For live UI polling, prefer lightweight stats — full journal only when asked
+    if (msg.statsOnly) {
+      const journal = getJournal(msg.tabId);
+      sendResponse({
+        active: !!session,
+        paused: !!session?.paused,
+        mode: session?.mode || lastSession?.mode || null,
+        harCount: getHarCount(msg.tabId),
+        networkCount: getNetworkStat(msg.tabId),
+        hasLastSession: !!lastSession && !session,
+        stats: {
+          logs: journal.length,
+          errors: journal.filter((e) => e.category === "error").length,
+          network: getNetworkStat(msg.tabId),
+          console: journal.filter((e) => e.category === "console").length,
+        },
+      });
+      return false;
+    }
     const journal = getJournal(msg.tabId);
     sendResponse({
       journal,
       active: !!session,
       paused: !!session?.paused,
-      mode: session?.mode || lastCaptureByTab.get(msg.tabId)?.mode || null,
+      mode: session?.mode || lastSession?.mode || null,
       harCount: getHarCount(msg.tabId),
       networkCount: getNetworkStat(msg.tabId),
+      hasLastSession: !!lastSession && !session,
     });
     return false;
   }
@@ -1066,30 +1243,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       har,
       entryCount: har.log.entries.length,
       active: activeSessions.has(msg.tabId),
+      hasLastSession: !!lastSession,
     });
     return false;
   }
   if (msg.action === "export") {
-    const format = msg.format || "har";
-    try {
-      const result = buildExportText(msg.tabId, format);
-      sendResponse({ success: true, ...result });
-    } catch (err) {
-      sendResponse({ success: false, error: err.message });
-    }
-    return false;
+    downloadExport(msg.tabId, msg.format || "har").then(sendResponse);
+    return true;
   }
-  if (msg.action === "clearHar") {
+  if (msg.action === "clearHar" || msg.action === "clearLastSession") {
     const session = activeSessions.get(msg.tabId);
     if (session) {
       session.harEntries = [];
       session.harPending.clear();
       session.networkRequestIds.clear();
+      session.journal = [];
     }
-    lastCaptureByTab.delete(msg.tabId);
-    chrome.storage.local.remove(`capture_${msg.tabId}`);
-    sendResponse({ success: true });
-    return false;
+    lastSession = null;
+    clearStoredSessions().then(() => sendResponse({ success: true }));
+    return true;
   }
   if (msg.action === "getActiveTabs") {
     sendResponse({ tabs: [...activeSessions.keys()] });

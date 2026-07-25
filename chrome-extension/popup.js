@@ -6,6 +6,7 @@ let currentTabId = null;
 let isActive = false;
 let isPaused = false;
 let currentMode = null;
+let hasLastSession = false;
 let statsInterval = null;
 
 function downloadBlob(filename, mime, content) {
@@ -27,6 +28,18 @@ function modeLabel(mode) {
   return mode || "";
 }
 
+function send(msg) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(msg, (resp) => {
+      if (chrome.runtime.lastError) {
+        resolve({ success: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      resolve(resp ?? { success: false, error: "No response from extension" });
+    });
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const idleControls = document.getElementById("idle-controls");
   const activeControls = document.getElementById("active-controls");
@@ -39,6 +52,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const harCount = document.getElementById("har-count");
   const tabUrlEl = document.getElementById("tab-url");
   const sessionLabel = document.getElementById("session-label");
+  const lastSessionBanner = document.getElementById("last-session-banner");
   const statsEl = document.getElementById("stats");
   const serverStatus = document.getElementById("server-status");
   const serverWarning = document.getElementById("server-warning");
@@ -58,56 +72,59 @@ document.addEventListener("DOMContentLoaded", async () => {
   refreshMcpStatus();
   loadSettingsIntoForm();
 
-  chrome.runtime.sendMessage({ action: "getStatus", tabId: currentTabId }, (resp) => {
-    if (resp?.active) {
-      setActiveState(true, resp.mode, resp.paused);
-    } else {
-      setActiveState(false);
-    }
-    updateHarCount(resp?.harCount || 0);
-    modeButtons.forEach((b) => {
-      b.disabled = false;
-    });
+  const status = await send({ action: "getStatus", tabId: currentTabId });
+  applyStatus(status);
+  modeButtons.forEach((b) => {
+    b.disabled = false;
   });
 
   modeButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const mode = btn.dataset.mode;
-      btn.disabled = true;
-      chrome.runtime.sendMessage(
-        { action: "activate", tabId: currentTabId, mode },
-        (resp) => {
-          if (resp?.success) {
-            setActiveState(true, mode, false);
-          } else {
-            alert("Failed to activate: " + (resp?.error || "Unknown error"));
-          }
-          modeButtons.forEach((b) => {
-            b.disabled = false;
-          });
-        }
-      );
-    });
-  });
-
-  pauseBtn.addEventListener("click", () => {
-    const action = isPaused ? "resume" : "pause";
-    chrome.runtime.sendMessage({ action, tabId: currentTabId }, (resp) => {
+      modeButtons.forEach((b) => {
+        b.disabled = true;
+      });
+      const resp = await send({ action: "activate", tabId: currentTabId, mode });
       if (resp?.success) {
-        setActiveState(true, resp.mode || currentMode, !!resp.paused);
+        setActiveState(true, mode, false);
+        hasLastSession = false;
+        updateLastSessionBanner();
+      } else {
+        alert("Failed to activate: " + (resp?.error || "Unknown error"));
       }
-    });
-  });
-
-  stopBtn.addEventListener("click", () => {
-    stopBtn.disabled = true;
-    chrome.runtime.sendMessage({ action: "stop", tabId: currentTabId }, () => {
-      chrome.runtime.sendMessage({ action: "getStatus", tabId: currentTabId }, (resp) => {
-        setActiveState(false);
-        updateHarCount(resp?.harCount || 0);
-        stopBtn.disabled = false;
+      modeButtons.forEach((b) => {
+        b.disabled = false;
       });
     });
+  });
+
+  pauseBtn.addEventListener("click", async () => {
+    const nextPaused = !isPaused;
+    // Optimistic UI so the button always reflects intent immediately
+    setPausedUi(nextPaused, currentMode);
+    pauseBtn.disabled = true;
+    const action = nextPaused ? "pause" : "resume";
+    const resp = await send({ action, tabId: currentTabId });
+    pauseBtn.disabled = false;
+    if (!resp?.success) {
+      // Revert
+      setPausedUi(!nextPaused, currentMode);
+      alert(resp?.error || "Could not pause/resume");
+      return;
+    }
+    setPausedUi(!!resp.paused, resp.mode || currentMode);
+  });
+
+  stopBtn.addEventListener("click", async () => {
+    stopBtn.disabled = true;
+    const resp = await send({ action: "stop", tabId: currentTabId });
+    stopBtn.disabled = false;
+    hasLastSession = !!resp?.saved || (resp?.harCount || 0) > 0 || !!(resp?.stats?.logs);
+    setActiveState(false);
+    if (resp?.stats) applyStats(resp.stats);
+    updateHarCount(resp?.harCount || resp?.stats?.har || 0);
+    updateLastSessionBanner();
+    startIdleLastSessionPolling();
   });
 
   journalBtn.addEventListener("click", () => {
@@ -128,30 +145,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     exportMenu.classList.add("hidden");
   });
 
-  exportMenu.addEventListener("click", (e) => {
+  exportMenu.addEventListener("click", async (e) => {
     e.stopPropagation();
     const btn = e.target.closest("button[data-format]");
     if (!btn) return;
     exportMenu.classList.add("hidden");
     const format = btn.dataset.format;
-    chrome.runtime.sendMessage(
-      { action: "export", tabId: currentTabId, format },
-      (resp) => {
-        if (!resp?.success) {
-          alert(resp?.error || "Export failed");
-          return;
-        }
-        if (format === "har" && resp.entryCount === 0) {
-          alert("No network requests recorded yet. Use Network or Both mode, then browse.");
-          return;
-        }
-        if ((format === "md" || format === "txt") && resp.entryCount === 0) {
-          alert("Nothing to export yet. Start recording first.");
-          return;
-        }
-        downloadBlob(resp.filename, resp.mime, resp.content);
-      }
-    );
+    exportBtn.disabled = true;
+    const resp = await send({ action: "export", tabId: currentTabId, format });
+    exportBtn.disabled = false;
+    if (!resp?.success) {
+      alert(resp?.error || "Export failed");
+      return;
+    }
+    if (resp.via === "message" && resp.content) {
+      downloadBlob(resp.filename, resp.mime, resp.content);
+    }
+    // downloads API shows the save dialog; nothing else needed
   });
 
   settingsBtn.addEventListener("click", () => {
@@ -160,75 +170,67 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("auth-type").addEventListener("change", syncAuthFields);
 
-  document.getElementById("settings-save").addEventListener("click", () => {
-    const settings = readSettingsFromForm();
+  document.getElementById("settings-save").addEventListener("click", async () => {
     settingsMsg.textContent = "Saving…";
     settingsMsg.classList.remove("error");
-    chrome.runtime.sendMessage({ action: "saveSettings", settings }, (resp) => {
-      if (!resp?.success) {
-        settingsMsg.textContent = resp?.error || "Save failed";
-        settingsMsg.classList.add("error");
-        return;
-      }
-      settingsMsg.textContent = "Saved";
-      refreshMcpStatus();
-    });
+    const resp = await send({ action: "saveSettings", settings: readSettingsFromForm() });
+    if (!resp?.success) {
+      settingsMsg.textContent = resp?.error || "Save failed";
+      settingsMsg.classList.add("error");
+      return;
+    }
+    settingsMsg.textContent = "Saved";
+    refreshMcpStatus();
   });
 
-  document.getElementById("settings-test").addEventListener("click", () => {
+  document.getElementById("settings-test").addEventListener("click", async () => {
     settingsMsg.textContent = "Testing…";
     settingsMsg.classList.remove("error");
-    // Save first so test uses current form values
-    chrome.runtime.sendMessage(
-      { action: "saveSettings", settings: readSettingsFromForm() },
-      (saveResp) => {
-        if (!saveResp?.success) {
-          settingsMsg.textContent = saveResp?.error || "Save failed before test";
-          settingsMsg.classList.add("error");
-          return;
-        }
-        chrome.runtime.sendMessage({ action: "checkMcpServer" }, (resp) => {
-          if (resp?.connected) {
-            settingsMsg.textContent = `Connected (${resp.url || "ok"})`;
-            settingsMsg.classList.remove("error");
-            refreshMcpStatus();
-          } else {
-            settingsMsg.textContent =
-              resp?.error || `Unreachable${resp?.status ? ` (${resp.status})` : ""}`;
-            settingsMsg.classList.add("error");
-            refreshMcpStatus();
-          }
-        });
-      }
-    );
+    const saveResp = await send({
+      action: "saveSettings",
+      settings: readSettingsFromForm(),
+    });
+    if (!saveResp?.success) {
+      settingsMsg.textContent = saveResp?.error || "Save failed before test";
+      settingsMsg.classList.add("error");
+      return;
+    }
+    const resp = await send({ action: "checkMcpServer" });
+    if (resp?.connected) {
+      settingsMsg.textContent = `Connected (${resp.url || "ok"})`;
+      settingsMsg.classList.remove("error");
+    } else {
+      settingsMsg.textContent =
+        resp?.error || `Unreachable${resp?.status ? ` (${resp.status})` : ""}`;
+      settingsMsg.classList.add("error");
+    }
+    refreshMcpStatus();
   });
 
-  function refreshMcpStatus() {
-    chrome.runtime.sendMessage({ action: "checkMcpServer" }, (resp) => {
-      if (resp?.connected) {
-        serverStatus.classList.remove("disconnected");
-        serverStatus.classList.add("connected");
-        serverWarning.classList.add("hidden");
-      } else {
-        serverStatus.classList.remove("connected");
-        serverStatus.classList.add("disconnected");
-        serverWarning.classList.remove("hidden");
-      }
-    });
+  async function refreshMcpStatus() {
+    const resp = await send({ action: "checkMcpServer" });
+    if (resp?.connected) {
+      serverStatus.classList.remove("disconnected");
+      serverStatus.classList.add("connected");
+      serverWarning.classList.add("hidden");
+    } else {
+      serverStatus.classList.remove("connected");
+      serverStatus.classList.add("disconnected");
+      serverWarning.classList.remove("hidden");
+    }
   }
 
-  function loadSettingsIntoForm() {
-    chrome.runtime.sendMessage({ action: "getSettings" }, (s) => {
-      if (!s) return;
-      document.getElementById("mcp-url").value = s.mcpUrl || "";
-      document.getElementById("auth-type").value = s.authType || "none";
-      document.getElementById("auth-token").value = s.authToken || "";
-      document.getElementById("auth-username").value = s.authUsername || "";
-      document.getElementById("auth-password").value = s.authPassword || "";
-      document.getElementById("auth-header-name").value = s.authHeaderName || "Authorization";
-      document.getElementById("auth-header-value").value = s.authHeaderValue || "";
-      syncAuthFields();
-    });
+  async function loadSettingsIntoForm() {
+    const s = await send({ action: "getSettings" });
+    if (!s || s.error) return;
+    document.getElementById("mcp-url").value = s.mcpUrl || "";
+    document.getElementById("auth-type").value = s.authType || "none";
+    document.getElementById("auth-token").value = s.authToken || "";
+    document.getElementById("auth-username").value = s.authUsername || "";
+    document.getElementById("auth-password").value = s.authPassword || "";
+    document.getElementById("auth-header-name").value = s.authHeaderName || "Authorization";
+    document.getElementById("auth-header-value").value = s.authHeaderValue || "";
+    syncAuthFields();
   }
 
   function readSettingsFromForm() {
@@ -254,30 +256,84 @@ document.addEventListener("DOMContentLoaded", async () => {
     harCount.textContent = `${count} request${count === 1 ? "" : "s"}`;
   }
 
+  function applyStats(stats) {
+    if (!stats) return;
+    document.getElementById("stat-logs").textContent = stats.logs ?? 0;
+    document.getElementById("stat-errors").textContent = stats.errors ?? 0;
+    document.getElementById("stat-network").textContent = stats.network ?? 0;
+    document.getElementById("stat-console").textContent = stats.console ?? 0;
+    if (stats.har != null) updateHarCount(stats.har);
+  }
+
+  function applyStatus(resp) {
+    if (!resp || resp.error) {
+      setActiveState(false);
+      return;
+    }
+    hasLastSession = !!resp.hasLastSession;
+    if (resp.active) {
+      setActiveState(true, resp.mode, resp.paused);
+    } else {
+      setActiveState(false);
+      if (resp.stats) {
+        statsEl.classList.remove("hidden");
+        applyStats(resp.stats);
+      }
+      updateHarCount(resp.harCount || 0);
+      updateLastSessionBanner();
+    }
+  }
+
+  function updateLastSessionBanner() {
+    if (!lastSessionBanner) return;
+    if (!isActive && hasLastSession) {
+      lastSessionBanner.classList.remove("hidden");
+    } else {
+      lastSessionBanner.classList.add("hidden");
+    }
+  }
+
+  function setPausedUi(paused, mode) {
+    isPaused = !!paused;
+    currentMode = mode || currentMode;
+    sessionLabel.classList.remove("hidden");
+    sessionLabel.textContent = isPaused
+      ? `Paused · ${modeLabel(currentMode)}`
+      : `Recording · ${modeLabel(currentMode)}`;
+    pauseText.textContent = isPaused ? "Resume" : "Pause";
+    pauseBtn.classList.toggle("is-paused", isPaused);
+    pauseBtn.title = isPaused ? "Recording is paused — click to resume" : "Pause recording";
+  }
+
   function setActiveState(active, mode = null, paused = false) {
     isActive = active;
-    isPaused = !!paused;
     currentMode = mode;
+    isPaused = !!paused;
 
     idleControls.classList.toggle("hidden", active);
     activeControls.classList.toggle("hidden", !active);
-    statsEl.classList.toggle("hidden", !active);
 
     if (active) {
-      sessionLabel.classList.remove("hidden");
-      sessionLabel.textContent = paused
-        ? `Paused · ${modeLabel(mode)}`
-        : `Recording · ${modeLabel(mode)}`;
-      pauseText.textContent = paused ? "Resume" : "Pause";
+      statsEl.classList.remove("hidden");
+      setPausedUi(paused, mode);
+      hasLastSession = false;
+      updateLastSessionBanner();
       startStatsPolling();
     } else {
+      pauseBtn.classList.remove("is-paused");
+      pauseText.textContent = "Pause";
       sessionLabel.classList.add("hidden");
-      sessionLabel.textContent = "";
       stopStatsPolling();
-      document.getElementById("stat-logs").textContent = "0";
-      document.getElementById("stat-errors").textContent = "0";
-      document.getElementById("stat-network").textContent = "0";
-      document.getElementById("stat-console").textContent = "0";
+      updateLastSessionBanner();
+      if (!hasLastSession) {
+        statsEl.classList.add("hidden");
+        document.getElementById("stat-logs").textContent = "0";
+        document.getElementById("stat-errors").textContent = "0";
+        document.getElementById("stat-network").textContent = "0";
+        document.getElementById("stat-console").textContent = "0";
+      } else {
+        statsEl.classList.remove("hidden");
+      }
     }
   }
 
@@ -287,6 +343,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     statsInterval = setInterval(updateStats, 1500);
   }
 
+  function startIdleLastSessionPolling() {
+    // one refresh after stop is enough
+  }
+
   function stopStatsPolling() {
     if (statsInterval) {
       clearInterval(statsInterval);
@@ -294,29 +354,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
-  function updateStats() {
-    chrome.runtime.sendMessage({ action: "getJournal", tabId: currentTabId }, (resp) => {
-      if (!resp) return;
-      const journal = resp.journal || [];
-      const errors = journal.filter((e) => e.category === "error").length;
-      const consoleMsgs = journal.filter((e) => e.category === "console").length;
-      document.getElementById("stat-logs").textContent = journal.length;
-      document.getElementById("stat-errors").textContent = errors;
-      document.getElementById("stat-network").textContent =
-        resp.networkCount ?? journal.filter((e) => e.category === "network").length;
-      document.getElementById("stat-console").textContent = consoleMsgs;
-          updateHarCount(resp.harCount || 0);
-          if (resp.active) {
-            if (resp.paused !== isPaused || resp.mode !== currentMode) {
-              isPaused = !!resp.paused;
-              currentMode = resp.mode || currentMode;
-              sessionLabel.classList.remove("hidden");
-              sessionLabel.textContent = isPaused
-                ? `Paused · ${modeLabel(currentMode)}`
-                : `Recording · ${modeLabel(currentMode)}`;
-              pauseText.textContent = isPaused ? "Resume" : "Pause";
-            }
-          }
+  async function updateStats() {
+    const resp = await send({
+      action: "getJournal",
+      tabId: currentTabId,
+      statsOnly: true,
     });
+    if (!resp || resp.error) return;
+    if (resp.stats) applyStats(resp.stats);
+    else {
+      document.getElementById("stat-logs").textContent = resp.stats?.logs ?? 0;
+    }
+    updateHarCount(resp.harCount || 0);
+    if (resp.active) {
+      if (resp.paused !== isPaused || resp.mode !== currentMode) {
+        setPausedUi(!!resp.paused, resp.mode || currentMode);
+      }
+    }
   }
 });

@@ -28,24 +28,26 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function downloadExport(format) {
     chrome.runtime.sendMessage({ action: "export", tabId, format }, (resp) => {
+      if (chrome.runtime.lastError) {
+        showToast(chrome.runtime.lastError.message);
+        return;
+      }
       if (!resp?.success) {
         showToast(resp?.error || "Export failed");
         return;
       }
-      if (resp.entryCount === 0) {
-        showToast("Nothing to export yet");
-        return;
+      if (resp.via === "message" && resp.content) {
+        const blob = new Blob([resp.content], { type: resp.mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = resp.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
       }
-      const blob = new Blob([resp.content], { type: resp.mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = resp.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast(`Exported ${resp.filename}`);
+      showToast(`Exported ${resp.filename || format}`);
     });
   }
 

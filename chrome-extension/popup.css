@@ -96,6 +96,23 @@ body {
   font-size: 11px;
 }
 
+.info-banner {
+  background: #1e3a5f;
+  border: 1px solid #89b4fa;
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #89b4fa;
+}
+
+.info-banner small {
+  display: block;
+  margin-top: 4px;
+  opacity: 0.85;
+  color: #a6adc8;
+}
+
 .hidden {
   display: none !important;
 }
@@ -279,6 +296,12 @@ body {
 
 .btn-pause:hover:not(:disabled) {
   background: #e6d59a;
+}
+
+.btn-pause.is-paused {
+  background: #fab387;
+  box-shadow: inset 0 0 0 2px #cba6f7;
+  font-weight: 800;
 }
 
 .btn-secondary {
