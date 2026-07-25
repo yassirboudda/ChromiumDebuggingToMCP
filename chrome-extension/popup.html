@@ -41,6 +41,13 @@
       </button>
     </div>
 
+    <div class="controls controls-secondary">
+      <button id="har-btn" class="btn btn-secondary" title="Export recorded network traffic as HAR" disabled>
+        <span>⬇ Export HAR</span>
+      </button>
+      <span id="har-count" class="har-count">0 requests</span>
+    </div>
+
     <div id="stats" class="stats hidden">
       <div class="stat">
         <span class="stat-label">Logs</span>
@@ -61,7 +68,7 @@
     </div>
 
     <div class="footer">
-      <small>Data sent to MCP server → GitHub Copilot</small>
+      <small>HAR export works offline · MCP server optional</small>
     </div>
   </div>
 

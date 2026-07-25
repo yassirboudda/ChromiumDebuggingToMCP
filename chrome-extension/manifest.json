@@ -1,14 +1,13 @@
 {
   "manifest_version": 3,
   "name": "DevTools MCP Logger",
-  "description": "Capture browser network, console & errors via CDP. Send activity to a local MCP server for AI coding assistants.",
-  "version": "1.1.0",
+  "description": "Record network traffic to HAR, plus console/errors/DOM via CDP. Export HAR or send activity to a local MCP server for AI assistants.",
+  "version": "1.2.0",
   "permissions": [
     "debugger",
     "activeTab",
     "tabs",
-    "storage",
-    "scripting"
+    "storage"
   ],
   "host_permissions": [
     "http://127.0.0.1:9223/*"

@@ -18,6 +18,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const searchInput = document.getElementById("search-input");
   const copyBtn = document.getElementById("copy-btn");
   const copyJsonBtn = document.getElementById("copy-json-btn");
+  const exportHarBtn = document.getElementById("export-har-btn");
   const clearBtn = document.getElementById("clear-btn");
   const statusText = document.getElementById("status-text");
   const entryCount = document.getElementById("entry-count");
@@ -50,6 +51,29 @@ document.addEventListener("DOMContentLoaded", () => {
   // Copy as JSON
   copyJsonBtn.addEventListener("click", () => {
     copyToClipboard(JSON.stringify(filteredEntries, null, 2));
+  });
+
+  // Export HAR
+  exportHarBtn.addEventListener("click", () => {
+    chrome.runtime.sendMessage({ action: "getHar", tabId }, (resp) => {
+      if (!resp?.har || !resp.har.log?.entries?.length) {
+        showToast("No HAR entries yet");
+        return;
+      }
+      const blob = new Blob([JSON.stringify(resp.har, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      a.href = url;
+      a.download = `devtools-mcp-${stamp}.har`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Exported ${resp.entryCount} HAR entries`);
+    });
   });
 
   // Clear

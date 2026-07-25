@@ -6,16 +6,32 @@ let currentTabId = null;
 let isActive = false;
 let statsInterval = null;
 
+function downloadHar(har) {
+  const blob = new Blob([JSON.stringify(har, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  a.href = url;
+  a.download = `devtools-mcp-${stamp}.har`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const toggleBtn = document.getElementById("toggle-btn");
   const toggleText = document.getElementById("toggle-text");
   const journalBtn = document.getElementById("journal-btn");
+  const harBtn = document.getElementById("har-btn");
+  const harCount = document.getElementById("har-count");
   const tabUrlEl = document.getElementById("tab-url");
   const statsEl = document.getElementById("stats");
   const serverStatus = document.getElementById("server-status");
   const serverWarning = document.getElementById("server-warning");
 
-  // Get current tab
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) {
     tabUrlEl.textContent = "No active tab";
@@ -24,7 +40,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   currentTabId = tab.id;
   tabUrlEl.textContent = tab.url || "unknown";
 
-  // Check MCP server status
   chrome.runtime.sendMessage({ action: "checkMcpServer" }, (resp) => {
     if (resp?.connected) {
       serverStatus.classList.remove("disconnected");
@@ -38,20 +53,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     toggleBtn.disabled = false;
   });
 
-  // Check current status
   chrome.runtime.sendMessage({ action: "getStatus", tabId: currentTabId }, (resp) => {
-    if (resp?.active) {
-      setActiveState(true);
-    }
+    if (resp?.active) setActiveState(true);
+    updateHarCount(resp?.harCount || 0);
   });
 
-  // Toggle button
   toggleBtn.addEventListener("click", async () => {
     toggleBtn.disabled = true;
     if (isActive) {
-      chrome.runtime.sendMessage({ action: "deactivate", tabId: currentTabId }, (resp) => {
+      chrome.runtime.sendMessage({ action: "deactivate", tabId: currentTabId }, () => {
         setActiveState(false);
         toggleBtn.disabled = false;
+        updateHarCount(0);
       });
     } else {
       chrome.runtime.sendMessage({ action: "activate", tabId: currentTabId }, (resp) => {
@@ -65,7 +78,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  // Journal button
   journalBtn.addEventListener("click", () => {
     chrome.windows.create({
       url: chrome.runtime.getURL(`journal.html?tabId=${currentTabId}`),
@@ -75,6 +87,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   });
 
+  harBtn.addEventListener("click", () => {
+    chrome.runtime.sendMessage({ action: "getHar", tabId: currentTabId }, (resp) => {
+      if (!resp?.har || !resp.har.log?.entries?.length) {
+        alert("No network requests recorded yet. Activate recording and browse first.");
+        return;
+      }
+      downloadHar(resp.har);
+    });
+  });
+
+  function updateHarCount(count) {
+    harCount.textContent = `${count} request${count === 1 ? "" : "s"}`;
+    harBtn.disabled = count === 0;
+  }
+
   function setActiveState(active) {
     isActive = active;
     if (active) {
@@ -82,6 +109,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       toggleBtn.classList.remove("btn-activate");
       toggleBtn.classList.add("btn-deactivate", "recording");
       statsEl.classList.remove("hidden");
+      harBtn.disabled = false;
       startStatsPolling();
     } else {
       toggleText.textContent = "Activate";
@@ -89,7 +117,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       toggleBtn.classList.add("btn-activate");
       statsEl.classList.add("hidden");
       stopStatsPolling();
-      // Reset stats
       document.getElementById("stat-logs").textContent = "0";
       document.getElementById("stat-errors").textContent = "0";
       document.getElementById("stat-network").textContent = "0";
@@ -120,6 +147,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       document.getElementById("stat-errors").textContent = errors;
       document.getElementById("stat-network").textContent = network;
       document.getElementById("stat-console").textContent = consoleMsgs;
+      updateHarCount(resp.harCount || 0);
     });
   }
 });

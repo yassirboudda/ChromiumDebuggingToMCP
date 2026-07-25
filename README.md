@@ -1,6 +1,6 @@
 # DevTools MCP Logger
 
-A Chrome extension + MCP server that captures all browser activity (network requests, console output, errors, DOM mutations, performance metrics) and exposes it to **GitHub Copilot** via the Model Context Protocol (MCP).
+A Chrome extension + MCP server that captures browser activity (network requests, console output, errors, DOM mutations, performance metrics), **exports network traffic as HAR**, and optionally exposes it to AI assistants via the Model Context Protocol (MCP).
 
 ## How It Works
 

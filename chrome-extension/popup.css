@@ -100,6 +100,17 @@ body {
   margin-bottom: 12px;
 }
 
+.controls-secondary {
+  align-items: center;
+  margin-top: -4px;
+}
+
+.har-count {
+  font-size: 11px;
+  color: #6c7086;
+  white-space: nowrap;
+}
+
 .btn {
   flex: 1;
   padding: 10px 12px;
