@@ -20,14 +20,19 @@
         <span class="title">DevTools MCP Logger</span>
       </div>
       <div class="header-actions">
-        <div id="server-status" class="status-dot disconnected" title="MCP Server status"></div>
+        <div id="server-status" class="status-dot idle" title="MCP optional"></div>
         <button id="settings-btn" class="icon-btn" title="Configuration" aria-label="Configuration">⚙</button>
       </div>
     </div>
 
     <div id="server-warning" class="warning hidden">
       <span>⚠ MCP server unreachable</span>
-      <small>Recording still works offline. Configure endpoint under ⚙ or start local <code>node server.js</code>.</small>
+      <small>Recording still works. Check the URL/auth under ⚙.</small>
+    </div>
+
+    <div id="record-tip" class="info-banner tip-banner hidden">
+      <span>Click around or reload the page to capture traffic</span>
+      <small>Only requests after Start are recorded.</small>
     </div>
 
     <div id="last-session-banner" class="info-banner hidden">
@@ -36,50 +41,63 @@
     </div>
 
     <div id="settings-panel" class="settings-panel hidden">
-      <h3>MCP endpoint</h3>
-      <label class="field">
-        <span>URL</span>
-        <input id="mcp-url" type="url" placeholder="http://127.0.0.1:9223" autocomplete="off">
+      <h3>Capture</h3>
+      <label class="check-field">
+        <input id="filter-noise" type="checkbox" checked>
+        <span>Skip analytics &amp; tracking traffic</span>
       </label>
-      <label class="field">
-        <span>Auth</span>
-        <select id="auth-type">
-          <option value="none">None</option>
-          <option value="bearer">Bearer token</option>
-          <option value="basic">Basic (username / password)</option>
-          <option value="header">Custom header</option>
-        </select>
+      <p class="settings-hint">Filters Google Analytics, ads, Hotjar, Facebook pixel, DoubleClick, etc. On by default — keeps HAR useful for agents/CLIs.</p>
+
+      <h3>MCP endpoint (optional)</h3>
+      <label class="check-field">
+        <input id="mcp-enabled" type="checkbox">
+        <span>Send events to an MCP server</span>
       </label>
-      <div id="auth-bearer" class="auth-fields hidden">
+      <div id="mcp-fields" class="mcp-fields hidden">
         <label class="field">
-          <span>Token</span>
-          <input id="auth-token" type="password" placeholder="Access token" autocomplete="off">
+          <span>URL</span>
+          <input id="mcp-url" type="url" placeholder="https://your-mcp.example.com" autocomplete="off">
         </label>
+        <label class="field">
+          <span>Auth</span>
+          <select id="auth-type">
+            <option value="none">None</option>
+            <option value="bearer">Bearer token</option>
+            <option value="basic">Basic (username / password)</option>
+            <option value="header">Custom header</option>
+          </select>
+        </label>
+        <div id="auth-bearer" class="auth-fields hidden">
+          <label class="field">
+            <span>Token</span>
+            <input id="auth-token" type="password" placeholder="Access token" autocomplete="off">
+          </label>
+        </div>
+        <div id="auth-basic" class="auth-fields hidden">
+          <label class="field">
+            <span>Username</span>
+            <input id="auth-username" type="text" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="auth-password" type="password" autocomplete="off">
+          </label>
+        </div>
+        <div id="auth-header" class="auth-fields hidden">
+          <label class="field">
+            <span>Header name</span>
+            <input id="auth-header-name" type="text" placeholder="Authorization" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Header value</span>
+            <input id="auth-header-value" type="password" placeholder="Bearer …" autocomplete="off">
+          </label>
+        </div>
+        <p class="settings-hint">Only used when enabled. Non-localhost URLs need host permission.</p>
       </div>
-      <div id="auth-basic" class="auth-fields hidden">
-        <label class="field">
-          <span>Username</span>
-          <input id="auth-username" type="text" autocomplete="off">
-        </label>
-        <label class="field">
-          <span>Password</span>
-          <input id="auth-password" type="password" autocomplete="off">
-        </label>
-      </div>
-      <div id="auth-header" class="auth-fields hidden">
-        <label class="field">
-          <span>Header name</span>
-          <input id="auth-header-name" type="text" placeholder="Authorization" autocomplete="off">
-        </label>
-        <label class="field">
-          <span>Header value</span>
-          <input id="auth-header-value" type="password" placeholder="Bearer …" autocomplete="off">
-        </label>
-      </div>
-      <p class="settings-hint">Credentials stay in local extension storage. Non-localhost URLs need host permission.</p>
       <div class="settings-actions">
         <button id="settings-save" class="btn btn-activate">Save</button>
-        <button id="settings-test" class="btn btn-secondary">Test</button>
+        <button id="settings-test" class="btn btn-secondary">Test MCP</button>
       </div>
       <div id="settings-msg" class="settings-msg"></div>
     </div>
@@ -150,7 +168,7 @@
     </div>
 
     <div class="footer">
-      <small>v1.3.1 · Export works offline · MCP optional</small>
+      <small>v1.3.2 · Export offline · MCP optional</small>
     </div>
   </div>
 

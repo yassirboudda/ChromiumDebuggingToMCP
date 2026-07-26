@@ -7,26 +7,109 @@
  */
 
 const DEFAULT_SETTINGS = {
-  mcpUrl: "http://127.0.0.1:9223",
+  mcpEnabled: false,
+  mcpUrl: "",
   authType: "none", // none | bearer | basic | header
   authToken: "",
   authUsername: "",
   authPassword: "",
   authHeaderName: "Authorization",
   authHeaderValue: "",
+  /** Skip analytics / ads / trackers in HAR + network journal (default on) */
+  filterNoiseTraffic: true,
 };
 
 const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.3.1";
+const EXTENSION_VERSION = "1.3.2";
 const LAST_SESSION_KEY = "lastSession";
+const ACTIVE_SESSIONS_KEY = "activeRecordings";
 
 /** @type {Map<number, object>} */
 const activeSessions = new Map();
 /** Single saved capture after Stop (replaced on each new recording) */
 let lastSession = null;
+
+/** @type {typeof DEFAULT_SETTINGS} */
+let settingsCache = { ...DEFAULT_SETTINGS };
+const settingsReady = loadSettings().then((s) => {
+  settingsCache = s;
+  return s;
+});
+
+/** Domains/paths that are usually useless for agent automation HAR */
+const NOISE_PATTERNS = [
+  /google-analytics\.com/i,
+  /googletagmanager\.com/i,
+  /googleadservices\.com/i,
+  /googlesyndication\.com/i,
+  /doubleclick\.net/i,
+  /adservice\.google\./i,
+  /pagead2\.googlesyndication/i,
+  /google\.com\/pagead/i,
+  /google\.com\/ads/i,
+  /facebook\.net/i,
+  /facebook\.com\/tr/i,
+  /facebook\.com\/privacy_sandbox/i,
+  /connect\.facebook\.net/i,
+  /hotjar\.com/i,
+  /static\.hotjar/i,
+  /clarity\.ms/i,
+  /mixpanel\.com/i,
+  /segment\.(io|com)/i,
+  /amplitude\.com/i,
+  /fullstory\.com/i,
+  /mouseflow\.com/i,
+  /newrelic\.com/i,
+  /nr-data\.net/i,
+  /scorecardresearch\.com/i,
+  /quantserve\.com/i,
+  /outbrain\.com/i,
+  /taboola\.com/i,
+  /adsystem\.amazon/i,
+  /adnxs\.com/i,
+  /criteo\.com/i,
+  /twitter\.com\/i\/adsct/i,
+  /ads-twitter\.com/i,
+  /linkedin\.com\/px/i,
+  /px\.ads\.linkedin/i,
+  /snap\.licdn\.com/i,
+  /bat\.bing\.com/i,
+  /analytics\.tiktok\.com/i,
+  /sentry\.io/i,
+  /bugsnag\.com/i,
+  /browser-intake-datadoghq/i,
+  /cdn\.cookielaw\.org/i,
+  /onetrust\.com/i,
+  /optimizely\.com/i,
+  /crazyegg\.com/i,
+  /heap-api\.com/i,
+  /heapanalytics\.com/i,
+  /pingdom\.net/i,
+  /rum\.hlx\./i,
+  /cloudflareinsights\.com/i,
+  /static\.cloudflareinsights/i,
+  /yieldify\.com/i,
+  /braze\.com/i,
+  /intercom\.io/i,
+  /intercomcdn\.com/i,
+];
+
+function isNoiseUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  if (url.startsWith("data:") || url.startsWith("blob:")) return true;
+  return NOISE_PATTERNS.some((re) => re.test(url));
+}
+
+function shouldSkipNetworkUrl(url) {
+  return settingsCache.filterNoiseTraffic !== false && isNoiseUrl(url);
+}
+
+function isMcpConfigured(settings = settingsCache) {
+  return !!(settings.mcpEnabled && settings.mcpUrl && String(settings.mcpUrl).trim());
+}
 
 function updateBadge(tabId, session) {
   if (!session) {
@@ -44,18 +127,30 @@ function updateBadge(tabId, session) {
 
 async function loadSettings() {
   const stored = await chrome.storage.local.get("settings");
-  return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  const merged = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  // Migrate old installs that always pointed at localhost MCP
+  if (stored.settings && stored.settings.mcpEnabled === undefined) {
+    const url = (stored.settings.mcpUrl || "").trim();
+    merged.mcpEnabled = !!(url && url !== "http://127.0.0.1:9223" && url !== "http://localhost:9223");
+    if (!merged.mcpEnabled && (url === "http://127.0.0.1:9223" || url === "http://localhost:9223")) {
+      merged.mcpUrl = "";
+    }
+  }
+  if (merged.filterNoiseTraffic === undefined) merged.filterNoiseTraffic = true;
+  settingsCache = merged;
+  return merged;
 }
 
 async function saveSettings(partial) {
   const current = await loadSettings();
   const next = { ...current, ...partial };
   await chrome.storage.local.set({ settings: next });
+  settingsCache = next;
   return next;
 }
 
 function mcpBaseUrl(settings) {
-  return (settings.mcpUrl || DEFAULT_SETTINGS.mcpUrl).replace(/\/$/, "");
+  return String(settings.mcpUrl || "").replace(/\/$/, "");
 }
 
 function buildAuthHeaders(settings) {
@@ -86,6 +181,7 @@ function buildAuthHeaders(settings) {
 async function sendToMcpServer(path, method, body) {
   try {
     const settings = await loadSettings();
+    if (!isMcpConfigured(settings)) return null;
     const resp = await fetch(`${mcpBaseUrl(settings)}${path}`, {
       method,
       headers: buildAuthHeaders(settings),
@@ -104,15 +200,18 @@ async function sendToMcpServer(path, method, body) {
 }
 
 async function checkMcpServer() {
+  const settings = await loadSettings();
+  if (!isMcpConfigured(settings)) {
+    return { connected: false, disabled: true, configured: false };
+  }
   try {
-    const settings = await loadSettings();
     const url = `${mcpBaseUrl(settings)}/health`;
     const resp = await fetch(url, {
       method: "GET",
       headers: buildAuthHeaders(settings),
     });
     if (!resp.ok) {
-      return { connected: false, status: resp.status, url };
+      return { connected: false, configured: true, status: resp.status, url };
     }
     let data = null;
     try {
@@ -120,15 +219,19 @@ async function checkMcpServer() {
     } catch {
       data = { status: "ok" };
     }
-    return { connected: true, data, url };
+    return { connected: true, configured: true, data, url };
   } catch (err) {
-    return { connected: false, error: err.message };
+    return { connected: false, configured: true, error: err.message };
   }
 }
 
 async function flushEvents(tabId) {
   const session = activeSessions.get(tabId);
   if (!session || session.eventBuffer.length === 0) return;
+  if (!isMcpConfigured()) {
+    session.eventBuffer.length = 0;
+    return;
+  }
 
   const events = session.eventBuffer.splice(0, MAX_BATCH_SIZE);
   await sendToMcpServer("/events", "POST", {
@@ -169,6 +272,7 @@ function recordEvent(tabId, category, type, data) {
   if (session.journal.length > 5000) {
     session.journal = session.journal.slice(-4000);
   }
+  schedulePersistActive();
 }
 
 function modeWantsNetwork(mode) {
@@ -177,6 +281,144 @@ function modeWantsNetwork(mode) {
 
 function modeWantsLogs(mode) {
   return mode === "logs" || mode === "both";
+}
+
+function createEmptySession(mode, extras = {}) {
+  return {
+    attached: true,
+    mode: mode || "both",
+    paused: false,
+    eventBuffer: [],
+    journal: [],
+    flushTimer: null,
+    harPending: new Map(),
+    harEntries: [],
+    networkRequestIds: new Set(),
+    skippedNoise: new Set(),
+    startedAt: new Date().toISOString(),
+    pageUrl: "",
+    pageTitle: "",
+    ...extras,
+  };
+}
+
+let persistTimer = null;
+function schedulePersistActive() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistActiveSessions().catch(() => {});
+  }, 1200);
+}
+
+async function persistActiveSessions() {
+  const dump = {};
+  for (const [tabId, s] of activeSessions.entries()) {
+    dump[String(tabId)] = {
+      mode: s.mode,
+      paused: !!s.paused,
+      startedAt: s.startedAt,
+      pageUrl: s.pageUrl,
+      pageTitle: s.pageTitle,
+      journal: (s.journal || []).slice(-3000),
+      harEntries: (s.harEntries || []).slice(-MAX_HAR_ENTRIES).map((e) => {
+        try {
+          const c = JSON.parse(JSON.stringify(e));
+          delete c._requestId;
+          if (c.response?.content) {
+            delete c.response.content.text;
+            delete c.response.content.encoding;
+          }
+          return c;
+        } catch {
+          return e;
+        }
+      }),
+      networkIds: [...(s.networkRequestIds || [])],
+    };
+  }
+  try {
+    await chrome.storage.session.set({ [ACTIVE_SESSIONS_KEY]: dump });
+  } catch {
+    // session storage may be unavailable in older builds — ignore
+  }
+}
+
+async function clearActiveRecordingsStore() {
+  try {
+    await chrome.storage.session.remove(ACTIVE_SESSIONS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+/** Recreate in-memory session if debugger is still attached after SW restart */
+function ensureLiveSession(tabId) {
+  if (activeSessions.has(tabId)) return activeSessions.get(tabId);
+  const session = createEmptySession("both", { restored: true });
+  activeSessions.set(tabId, session);
+  // Enrich from storage + re-enable domains asynchronously
+  hydrateRestoredSession(tabId).catch(() => {});
+  return session;
+}
+
+async function hydrateRestoredSession(tabId) {
+  let saved = null;
+  try {
+    const stored = await chrome.storage.session.get(ACTIVE_SESSIONS_KEY);
+    const dump = stored?.[ACTIVE_SESSIONS_KEY] || {};
+    saved = dump[String(tabId)] || dump[tabId] || null;
+  } catch {
+    // ignore
+  }
+  let session = activeSessions.get(tabId);
+  if (!session) {
+    session = createEmptySession(saved?.mode || "both", { restored: true });
+    activeSessions.set(tabId, session);
+  }
+  if (saved) {
+    session.mode = saved.mode || session.mode || "both";
+    session.paused = !!saved.paused;
+    session.startedAt = saved.startedAt || session.startedAt;
+    session.pageUrl = saved.pageUrl || session.pageUrl;
+    session.pageTitle = saved.pageTitle || session.pageTitle;
+    if ((!session.journal || session.journal.length === 0) && saved.journal) {
+      session.journal = saved.journal;
+    }
+    if ((!session.harEntries || session.harEntries.length === 0) && saved.harEntries) {
+      session.harEntries = saved.harEntries;
+    }
+    if (saved.networkIds?.length) {
+      for (const id of saved.networkIds) session.networkRequestIds.add(id);
+    }
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    session.pageUrl = tab.url || session.pageUrl;
+    session.pageTitle = tab.title || session.pageTitle;
+  } catch {
+    // ignore
+  }
+  await enableDomains(tabId, session.mode);
+  if (!session.flushTimer) startFlushTimer(tabId);
+  updateBadge(tabId, session);
+}
+
+async function restoreActiveSessionsFromDebugger() {
+  await settingsReady;
+  let targets = [];
+  try {
+    targets = await chrome.debugger.getTargets();
+  } catch {
+    return;
+  }
+  const attached = targets.filter((t) => t.tabId != null && t.attached);
+  for (const t of attached) {
+    if (!activeSessions.has(t.tabId)) {
+      ensureLiveSession(t.tabId);
+      await hydrateRestoredSession(t.tabId);
+    }
+  }
 }
 
 // ─── HAR helpers ───────────────────────────────────────────────────────────────
@@ -532,22 +774,34 @@ function snapshotCapture(tabId) {
 
 function onDebuggerEvent(source, method, params) {
   const tabId = source.tabId;
-  const session = activeSessions.get(tabId);
+  // SW may have restarted while debugger stayed attached — recreate session shell
+  const session = ensureLiveSession(tabId);
   if (!session || session.paused) return;
 
   const isNetwork = method.startsWith("Network.");
   if (isNetwork && !modeWantsNetwork(session.mode)) return;
   if (!isNetwork && !modeWantsLogs(session.mode) && !method.startsWith("Page.frame")) {
-    // Still track main frame URL for HAR page metadata
     if (method === "Page.frameNavigated" && params.frame?.parentId == null && params.frame?.url) {
       session.pageUrl = params.frame.url;
     }
     if (!modeWantsLogs(session.mode)) return;
   }
 
+  if (isNetwork && session.skippedNoise?.has(params.requestId)) {
+    if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
+      session.skippedNoise.delete(params.requestId);
+    }
+    return;
+  }
+
   if (method === "Network.requestWillBeSent") {
-    const entry = ensureHarEntry(session, params.requestId);
     const req = params.request || {};
+    if (shouldSkipNetworkUrl(req.url)) {
+      if (!session.skippedNoise) session.skippedNoise = new Set();
+      session.skippedNoise.add(params.requestId);
+      return;
+    }
+    const entry = ensureHarEntry(session, params.requestId);
     if (!entry.request.url) {
       entry.startedDateTime = new Date(
         params.wallTime ? params.wallTime * 1000 : Date.now()
@@ -577,14 +831,18 @@ function onDebuggerEvent(source, method, params) {
       requestId: params.requestId,
       url: req.url,
       method: req.method,
-      headers: req.headers,
       type: params.type,
-      initiator: params.initiator,
       timestamp: params.timestamp,
     });
   } else if (method === "Network.responseReceived") {
-    const entry = ensureHarEntry(session, params.requestId);
     const res = params.response || {};
+    if (shouldSkipNetworkUrl(res.url)) {
+      if (!session.skippedNoise) session.skippedNoise = new Set();
+      session.skippedNoise.add(params.requestId);
+      session.harPending.delete(params.requestId);
+      return;
+    }
+    const entry = ensureHarEntry(session, params.requestId);
     entry.response.status = res.status || 0;
     entry.response.statusText = res.statusText || "";
     entry.response.headers = headersToArray(res.headers);
@@ -788,27 +1046,28 @@ function simplifyPreview(preview) {
 async function enableDomains(tabId, mode) {
   const cmds = [];
   if (modeWantsNetwork(mode)) {
+    // Prefer simple enable — some Chromium builds reject buffer size options
     cmds.push(
-      chrome.debugger.sendCommand({ tabId }, "Network.enable", {
-        maxPostDataSize: MAX_BODY_BYTES,
-        maxResourceBufferSize: MAX_BODY_BYTES,
-        maxTotalBufferSize: MAX_BODY_BYTES * 8,
-      })
+      chrome.debugger
+        .sendCommand({ tabId }, "Network.enable", { maxPostDataSize: MAX_BODY_BYTES })
+        .catch(() => chrome.debugger.sendCommand({ tabId }, "Network.enable", {}))
     );
-    // Disable cache so subsequent navigations/XHR are always visible
-    cmds.push(chrome.debugger.sendCommand({ tabId }, "Network.setCacheDisabled", { cacheDisabled: true }));
+    cmds.push(
+      chrome.debugger
+        .sendCommand({ tabId }, "Network.setCacheDisabled", { cacheDisabled: true })
+        .catch(() => {})
+    );
   }
   if (modeWantsLogs(mode)) {
     cmds.push(
       chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {}),
       chrome.debugger.sendCommand({ tabId }, "Page.enable", {}),
       chrome.debugger.sendCommand({ tabId }, "Log.enable", {}),
-      chrome.debugger.sendCommand({ tabId }, "DOM.enable", {}),
+      // Skip DOM.enable — floods journal and rarely helps agent automation HAR
       chrome.debugger.sendCommand({ tabId }, "Performance.enable", {}),
       chrome.debugger.sendCommand({ tabId }, "Debugger.enable", {})
     );
   } else if (modeWantsNetwork(mode)) {
-    // Need Page for URL / navigation metadata even in network-only
     cmds.push(chrome.debugger.sendCommand({ tabId }, "Page.enable", {}));
   }
   const results = await Promise.allSettled(cmds);
@@ -832,11 +1091,15 @@ async function attachToTab(tabId, mode = "both") {
   // New recording replaces any previous saved session
   lastSession = null;
   await clearStoredSessions();
+  await clearActiveRecordingsStore();
 
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
   } catch (err) {
-    return { success: false, error: err.message };
+    // Already attached (e.g. after SW restart) — reuse
+    if (!/already attached/i.test(err.message || "")) {
+      return { success: false, error: err.message };
+    }
   }
 
   let pageUrl = "";
@@ -849,32 +1112,29 @@ async function attachToTab(tabId, mode = "both") {
     // ignore
   }
 
-  activeSessions.set(tabId, {
-    attached: true,
-    mode,
-    paused: false,
-    eventBuffer: [],
-    journal: [],
-    flushTimer: null,
-    harPending: new Map(),
-    harEntries: [],
-    networkRequestIds: new Set(),
-    startedAt: new Date().toISOString(),
-    pageUrl,
-    pageTitle,
-  });
+  activeSessions.set(
+    tabId,
+    createEmptySession(mode, {
+      pageUrl,
+      pageTitle,
+      startedAt: new Date().toISOString(),
+    })
+  );
 
   await enableDomains(tabId, mode);
+  await persistActiveSessions();
 
-  try {
-    await sendToMcpServer("/meta", "POST", {
-      tabId: String(tabId),
-      url: pageUrl,
-      title: pageTitle,
-      mode,
-    });
-  } catch {
-    // ignore
+  if (isMcpConfigured()) {
+    try {
+      await sendToMcpServer("/meta", "POST", {
+        tabId: String(tabId),
+        url: pageUrl,
+        title: pageTitle,
+        mode,
+      });
+    } catch {
+      // ignore
+    }
   }
 
   startFlushTimer(tabId);
@@ -883,7 +1143,7 @@ async function attachToTab(tabId, mode = "both") {
   const modeLabel =
     mode === "logs" ? "logs" : mode === "network" ? "network traffic" : "logs + network";
   recordEvent(tabId, "console", "info", {
-    text: `DevTools MCP Logger activated — recording ${modeLabel}`,
+    text: `DevTools MCP Logger activated — recording ${modeLabel}. Interact with the page (or reload) to capture traffic.`,
     level: "info",
   });
 
@@ -914,6 +1174,7 @@ async function detachFromTab(tabId) {
 
   activeSessions.delete(tabId);
   updateBadge(tabId, null);
+  await clearActiveRecordingsStore();
   return {
     success: true,
     saved: true,
@@ -948,6 +1209,7 @@ function setPaused(tabId, paused) {
   }
 
   updateBadge(tabId, session);
+  schedulePersistActive();
   return { success: true, paused: session.paused, mode: session.mode, active: true };
 }
 
@@ -1150,12 +1412,13 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.title) session.pageTitle = changeInfo.title;
 });
 
-// Restore single last session after service worker restarts
+// Restore single last session + any live debugger attachments after SW restart
 chrome.storage.local.get([LAST_SESSION_KEY]).then((stored) => {
   if (stored?.[LAST_SESSION_KEY]?.har || stored?.[LAST_SESSION_KEY]?.journal) {
     lastSession = stored[LAST_SESSION_KEY];
   }
 });
+restoreActiveSessionsFromDebugger().catch(() => {});
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "activate") {
@@ -1175,34 +1438,53 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.action === "getStatus") {
-    const session = activeSessions.get(msg.tabId);
-    const journal = getJournal(msg.tabId);
-    sendResponse({
-      active: !!session,
-      paused: !!session?.paused,
-      mode: session?.mode || lastSession?.mode || null,
-      harCount: getHarCount(msg.tabId),
-      networkCount: getNetworkStat(msg.tabId),
-      hasLastSession: !!lastSession && !session,
-      lastSessionAt: lastSession?.stoppedAt || null,
-      stats: session
-        ? {
-            logs: journal.length,
-            errors: journal.filter((e) => e.category === "error").length,
-            network: getNetworkStat(msg.tabId),
-            console: journal.filter((e) => e.category === "console").length,
-            har: getHarCount(msg.tabId),
+    (async () => {
+      let session = activeSessions.get(msg.tabId);
+      if (!session) {
+        try {
+          const targets = await chrome.debugger.getTargets();
+          const attached = targets.some((t) => t.tabId === msg.tabId && t.attached);
+          if (attached) {
+            await hydrateRestoredSession(msg.tabId);
+            session = activeSessions.get(msg.tabId);
           }
-        : lastSession?.stats || {
-            logs: journal.length,
-            errors: journal.filter((e) => e.category === "error").length,
-            network: getNetworkStat(msg.tabId),
-            console: journal.filter((e) => e.category === "console").length,
-            har: getHarCount(msg.tabId),
-          },
-      version: EXTENSION_VERSION,
-    });
-    return false;
+        } catch {
+          // ignore
+        }
+      }
+      const journal = getJournal(msg.tabId);
+      sendResponse({
+        active: !!session,
+        paused: !!session?.paused,
+        mode: session?.mode || lastSession?.mode || null,
+        harCount: getHarCount(msg.tabId),
+        networkCount: getNetworkStat(msg.tabId),
+        hasLastSession: !!lastSession && !session,
+        lastSessionAt: lastSession?.stoppedAt || null,
+        filterNoiseTraffic: settingsCache.filterNoiseTraffic !== false,
+        mcpConfigured: isMcpConfigured(),
+        tip: session
+          ? "Interact with the page or reload to capture requests started after recording began."
+          : null,
+        stats: session
+          ? {
+              logs: journal.length,
+              errors: journal.filter((e) => e.category === "error").length,
+              network: getNetworkStat(msg.tabId),
+              console: journal.filter((e) => e.category === "console").length,
+              har: getHarCount(msg.tabId),
+            }
+          : lastSession?.stats || {
+              logs: journal.length,
+              errors: journal.filter((e) => e.category === "error").length,
+              network: getNetworkStat(msg.tabId),
+              console: journal.filter((e) => e.category === "console").length,
+              har: getHarCount(msg.tabId),
+            },
+        version: EXTENSION_VERSION,
+      });
+    })();
+    return true;
   }
   if (msg.action === "getJournal") {
     const session = activeSessions.get(msg.tabId);
@@ -1278,14 +1560,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "saveSettings") {
     (async () => {
       const next = { ...DEFAULT_SETTINGS, ...(msg.settings || {}) };
-      const perm = await ensureHostPermission(next.mcpUrl);
-      if (!perm.granted) {
-        sendResponse({
-          success: false,
-          error: perm.error || "Host permission denied for MCP endpoint",
-          permission: perm,
-        });
-        return;
+      if (next.mcpEnabled && next.mcpUrl) {
+        const perm = await ensureHostPermission(next.mcpUrl);
+        if (!perm.granted) {
+          sendResponse({
+            success: false,
+            error: perm.error || "Host permission denied for MCP endpoint",
+            permission: perm,
+          });
+          return;
+        }
       }
       const saved = await saveSettings(next);
       sendResponse({ success: true, settings: saved });

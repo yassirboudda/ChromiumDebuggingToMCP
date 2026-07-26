@@ -56,6 +56,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const statsEl = document.getElementById("stats");
   const serverStatus = document.getElementById("server-status");
   const serverWarning = document.getElementById("server-warning");
+  const recordTip = document.getElementById("record-tip");
   const settingsBtn = document.getElementById("settings-btn");
   const settingsPanel = document.getElementById("settings-panel");
   const settingsMsg = document.getElementById("settings-msg");
@@ -69,8 +70,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   currentTabId = tab.id;
   tabUrlEl.textContent = tab.url || "unknown";
 
+  await loadSettingsIntoForm();
   refreshMcpStatus();
-  loadSettingsIntoForm();
 
   const status = await send({ action: "getStatus", tabId: currentTabId });
   applyStatus(status);
@@ -89,6 +90,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         setActiveState(true, mode, false);
         hasLastSession = false;
         updateLastSessionBanner();
+        if (recordTip) recordTip.classList.remove("hidden");
       } else {
         alert("Failed to activate: " + (resp?.error || "Unknown error"));
       }
@@ -169,6 +171,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("auth-type").addEventListener("change", syncAuthFields);
+  document.getElementById("mcp-enabled").addEventListener("change", syncMcpFields);
 
   document.getElementById("settings-save").addEventListener("click", async () => {
     settingsMsg.textContent = "Saving…";
@@ -184,19 +187,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("settings-test").addEventListener("click", async () => {
+    const form = readSettingsFromForm();
+    if (!form.mcpEnabled) {
+      settingsMsg.textContent = "Enable MCP first, then Test";
+      settingsMsg.classList.add("error");
+      return;
+    }
     settingsMsg.textContent = "Testing…";
     settingsMsg.classList.remove("error");
-    const saveResp = await send({
-      action: "saveSettings",
-      settings: readSettingsFromForm(),
-    });
+    const saveResp = await send({ action: "saveSettings", settings: form });
     if (!saveResp?.success) {
       settingsMsg.textContent = saveResp?.error || "Save failed before test";
       settingsMsg.classList.add("error");
       return;
     }
     const resp = await send({ action: "checkMcpServer" });
-    if (resp?.connected) {
+    if (resp?.disabled) {
+      settingsMsg.textContent = "MCP not enabled";
+      settingsMsg.classList.add("error");
+    } else if (resp?.connected) {
       settingsMsg.textContent = `Connected (${resp.url || "ok"})`;
       settingsMsg.classList.remove("error");
     } else {
@@ -209,13 +218,20 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   async function refreshMcpStatus() {
     const resp = await send({ action: "checkMcpServer" });
+    serverStatus.classList.remove("connected", "disconnected", "idle");
+    if (resp?.disabled || resp?.configured === false) {
+      serverStatus.classList.add("idle");
+      serverStatus.title = "MCP not configured (optional)";
+      serverWarning.classList.add("hidden");
+      return;
+    }
     if (resp?.connected) {
-      serverStatus.classList.remove("disconnected");
       serverStatus.classList.add("connected");
+      serverStatus.title = "MCP connected";
       serverWarning.classList.add("hidden");
     } else {
-      serverStatus.classList.remove("connected");
       serverStatus.classList.add("disconnected");
+      serverStatus.title = "MCP unreachable";
       serverWarning.classList.remove("hidden");
     }
   }
@@ -223,6 +239,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function loadSettingsIntoForm() {
     const s = await send({ action: "getSettings" });
     if (!s || s.error) return;
+    document.getElementById("mcp-enabled").checked = !!s.mcpEnabled;
     document.getElementById("mcp-url").value = s.mcpUrl || "";
     document.getElementById("auth-type").value = s.authType || "none";
     document.getElementById("auth-token").value = s.authToken || "";
@@ -230,18 +247,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("auth-password").value = s.authPassword || "";
     document.getElementById("auth-header-name").value = s.authHeaderName || "Authorization";
     document.getElementById("auth-header-value").value = s.authHeaderValue || "";
+    document.getElementById("filter-noise").checked = s.filterNoiseTraffic !== false;
     syncAuthFields();
+    syncMcpFields();
   }
 
   function readSettingsFromForm() {
     return {
-      mcpUrl: document.getElementById("mcp-url").value.trim() || "http://127.0.0.1:9223",
+      mcpEnabled: document.getElementById("mcp-enabled").checked,
+      mcpUrl: document.getElementById("mcp-url").value.trim(),
       authType: document.getElementById("auth-type").value,
       authToken: document.getElementById("auth-token").value,
       authUsername: document.getElementById("auth-username").value,
       authPassword: document.getElementById("auth-password").value,
       authHeaderName: document.getElementById("auth-header-name").value.trim() || "Authorization",
       authHeaderValue: document.getElementById("auth-header-value").value,
+      filterNoiseTraffic: document.getElementById("filter-noise").checked,
     };
   }
 
@@ -250,6 +271,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("auth-bearer").classList.toggle("hidden", type !== "bearer");
     document.getElementById("auth-basic").classList.toggle("hidden", type !== "basic");
     document.getElementById("auth-header").classList.toggle("hidden", type !== "header");
+  }
+
+  function syncMcpFields() {
+    const on = document.getElementById("mcp-enabled").checked;
+    document.getElementById("mcp-fields").classList.toggle("hidden", !on);
+    document.getElementById("settings-test").disabled = !on;
   }
 
   function updateHarCount(count) {
@@ -318,11 +345,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       setPausedUi(paused, mode);
       hasLastSession = false;
       updateLastSessionBanner();
+      if (recordTip) recordTip.classList.remove("hidden");
       startStatsPolling();
     } else {
       pauseBtn.classList.remove("is-paused");
       pauseText.textContent = "Pause";
       sessionLabel.classList.add("hidden");
+      if (recordTip) recordTip.classList.add("hidden");
       stopStatsPolling();
       updateLastSessionBanner();
       if (!hasLastSession) {
@@ -362,13 +391,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
     if (!resp || resp.error) return;
     if (resp.stats) applyStats(resp.stats);
-    else {
-      document.getElementById("stat-logs").textContent = resp.stats?.logs ?? 0;
-    }
     updateHarCount(resp.harCount || 0);
     if (resp.active) {
-      if (resp.paused !== isPaused || resp.mode !== currentMode) {
+      if (resp.paused !== isPaused || (resp.mode && resp.mode !== currentMode)) {
         setPausedUi(!!resp.paused, resp.mode || currentMode);
+      }
+      // Hide tip once we have traffic
+      if (recordTip && (resp.harCount > 0 || (resp.stats?.network || 0) > 0)) {
+        recordTip.classList.add("hidden");
       }
     }
   }

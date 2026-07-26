@@ -73,6 +73,35 @@ body {
   box-shadow: 0 0 6px #f38ba8;
 }
 
+.status-dot.idle {
+  background: #6c7086;
+  box-shadow: none;
+}
+
+.check-field {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #cdd6f4;
+  cursor: pointer;
+}
+
+.check-field input {
+  margin-top: 2px;
+}
+
+.mcp-fields {
+  margin-top: 4px;
+}
+
+.tip-banner {
+  background: #2a2b3d;
+  border-color: #585b70;
+  color: #a6adc8;
+}
+
 .warning {
   background: #45350a;
   border: 1px solid #f9e2af;

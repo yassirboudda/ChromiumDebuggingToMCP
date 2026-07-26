@@ -21,25 +21,18 @@ A Chrome extension + MCP server that captures browser activity (network requests
 
 ## Features
 
-### Chrome Extension (v1.3.0)
+### Chrome Extension (v1.3.2)
 - **Three recording modes** per tab:
-  - **Logs** — console, errors, DOM, performance, sources
+  - **Logs** — console, errors, performance, sources
   - **Network** — HTTP traffic only (HAR-ready)
   - **Both** — logs + network
 - **Pause / Resume / Stop** while attached (pause keeps debugger attached)
-- Real-time capture of:
-  - **Network requests** (URLs, methods, status codes, headers, timing, bodies up to 256KB)
-  - **Console output** (log, warn, error, info with stack traces)
-  - **JavaScript errors** & exceptions
-  - **DOM mutations**, performance metrics, script sources
-- **Export** capture as **HAR**, **Markdown (.md)**, or **Text (.txt)** (works offline / after stop)
-- **MCP endpoint configuration** (⚙ in popup):
-  - Custom URL (localhost or remote)
-  - Auth: none, Bearer token, Basic, or custom header
-  - Host permission requested for non-localhost endpoints
+- **Skip analytics & tracking** (default on): drops GA, ads, Hotjar, Facebook pixel, DoubleClick, etc. so exports stay useful for agents/CLIs
+- **Export** capture as **HAR**, **Markdown (.md)**, or **Text (.txt)** (works offline / after stop; only the last session is kept)
+- **MCP endpoint optional** (⚙): off by default; enable + URL + auth only if you want remote event shipping
 - **Recording indicator** — red `REC` badge, yellow `PAUS` when paused
+- Survives MV3 service-worker restarts while the debugger stays attached
 - **Log Journal** window with filters, search, copy, and multi-format export
-- MCP server is optional — local recording/export works without it
 
 ### MCP Server
 - Exposes tools for GitHub Copilot:
