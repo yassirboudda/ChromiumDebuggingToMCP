@@ -71,7 +71,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   tabUrlEl.textContent = tab.url || "unknown";
 
   await loadSettingsIntoForm();
-  refreshMcpStatus();
+  await refreshMcpStatus();
+
+  // Prefer storage-backed live stats (survives SW restarts / port closes)
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !changes.liveStats) return;
+    const s = changes.liveStats.newValue;
+    if (!s || (s.tabId != null && s.tabId !== currentTabId)) return;
+    applyLiveStats(s);
+  });
+  chrome.storage.local.get("liveStats").then((stored) => {
+    if (stored.liveStats?.tabId === currentTabId || stored.liveStats?.active) {
+      applyLiveStats(stored.liveStats);
+    }
+  });
 
   const status = await send({ action: "getStatus", tabId: currentTabId });
   applyStatus(status);
@@ -155,15 +168,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     const format = btn.dataset.format;
     exportBtn.disabled = true;
     const resp = await send({ action: "export", tabId: currentTabId, format });
-    exportBtn.disabled = false;
-    if (!resp?.success) {
+    if (!resp?.success && !resp?.started) {
+      exportBtn.disabled = false;
       alert(resp?.error || "Export failed");
       return;
     }
-    if (resp.via === "message" && resp.content) {
-      downloadBlob(resp.filename, resp.mime, resp.content);
-    }
-    // downloads API shows the save dialog; nothing else needed
+    // Background builds + downloads asynchronously; wait for result flag
+    const started = Date.now();
+    const waitResult = async () => {
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const stored = await chrome.storage.local.get("lastExportResult");
+        const result = stored.lastExportResult;
+        if (result && result.ts >= started - 500) {
+          exportBtn.disabled = false;
+          if (!result.success) {
+            alert(result.error || "Export failed");
+          } else if (result.via === "message" && result.content) {
+            downloadBlob(result.filename, result.mime, result.content);
+          }
+          // else chrome.downloads save dialog already shown
+          return;
+        }
+      }
+      exportBtn.disabled = false;
+      // No result yet — download may still have opened
+    };
+    waitResult();
   });
 
   settingsBtn.addEventListener("click", () => {
@@ -217,8 +248,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   async function refreshMcpStatus() {
-    const resp = await send({ action: "checkMcpServer" });
+    const settings = await send({ action: "getSettings" });
     serverStatus.classList.remove("connected", "disconnected", "idle");
+    if (!settings?.mcpEnabled || !String(settings.mcpUrl || "").trim()) {
+      serverStatus.classList.add("idle");
+      serverStatus.title = "MCP not configured (optional)";
+      serverWarning.classList.add("hidden");
+      return;
+    }
+    const resp = await send({ action: "checkMcpServer" });
     if (resp?.disabled || resp?.configured === false) {
       serverStatus.classList.add("idle");
       serverStatus.title = "MCP not configured (optional)";
@@ -233,6 +271,31 @@ document.addEventListener("DOMContentLoaded", async () => {
       serverStatus.classList.add("disconnected");
       serverStatus.title = "MCP unreachable";
       serverWarning.classList.remove("hidden");
+    }
+  }
+
+  function applyLiveStats(s) {
+    if (!s) return;
+    applyStats({
+      logs: s.logs,
+      errors: s.errors,
+      network: s.networkCount,
+      console: s.console,
+      har: s.harCount,
+    });
+    updateHarCount(s.harCount || 0);
+    if (s.active) {
+      if (!isActive) setActiveState(true, s.mode || currentMode, !!s.paused);
+      else if (s.paused !== isPaused || (s.mode && s.mode !== currentMode)) {
+        setPausedUi(!!s.paused, s.mode || currentMode);
+      }
+      if (recordTip && (s.harCount > 0 || s.networkCount > 0)) {
+        recordTip.classList.add("hidden");
+      }
+    } else if (isActive === false && (s.hasLastSession || s.harCount > 0 || s.logs > 0)) {
+      hasLastSession = true;
+      statsEl.classList.remove("hidden");
+      updateLastSessionBanner();
     }
   }
 

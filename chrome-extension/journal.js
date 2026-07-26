@@ -27,27 +27,28 @@ document.addEventListener("DOMContentLoaded", () => {
   const toast = document.getElementById("copy-toast");
 
   function downloadExport(format) {
-    chrome.runtime.sendMessage({ action: "export", tabId, format }, (resp) => {
+    const started = Date.now();
+    chrome.runtime.sendMessage({ action: "export", tabId, format }, async (resp) => {
       if (chrome.runtime.lastError) {
         showToast(chrome.runtime.lastError.message);
         return;
       }
-      if (!resp?.success) {
+      if (!resp?.success && !resp?.started) {
         showToast(resp?.error || "Export failed");
         return;
       }
-      if (resp.via === "message" && resp.content) {
-        const blob = new Blob([resp.content], { type: resp.mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = resp.filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+      showToast("Building export…");
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const stored = await chrome.storage.local.get("lastExportResult");
+        const result = stored.lastExportResult;
+        if (result && result.ts >= started - 500) {
+          if (!result.success) showToast(result.error || "Export failed");
+          else showToast(`Exported ${result.filename || format}`);
+          return;
+        }
       }
-      showToast(`Exported ${resp.filename || format}`);
+      showToast("Export started (check downloads)");
     });
   }
 
@@ -169,6 +170,43 @@ document.addEventListener("DOMContentLoaded", () => {
     div.appendChild(data);
     div.appendChild(copyBtnEl);
 
+    if (entry.category === "network" && (entry.data?.headers || entry.data?.cookies)) {
+      div.style.cursor = "pointer";
+      div.title = "Click to show headers & cookies";
+      div.addEventListener("click", () => {
+        const existing = div.querySelector(".log-detail");
+        if (existing) {
+          existing.remove();
+          return;
+        }
+        const detail = document.createElement("pre");
+        detail.className = "log-detail";
+        const d = entry.data || {};
+        const lines = [];
+        if (d.method || d.url) lines.push(`${d.method || ""} ${d.url || ""}`.trim());
+        if (d.status != null) lines.push(`Status: ${d.status} ${d.statusText || ""}`);
+        if (d.cookies?.length) {
+          lines.push("Cookies:");
+          for (const c of d.cookies) {
+            lines.push(`  ${c.name}=${c.value}${c.domain ? `  domain=${c.domain}` : ""}`);
+          }
+        }
+        if (d.headers?.length) {
+          lines.push("Headers:");
+          for (const h of d.headers) lines.push(`  ${h.name}: ${h.value}`);
+        } else if (d.headers && typeof d.headers === "object") {
+          lines.push("Headers:");
+          for (const [k, v] of Object.entries(d.headers)) lines.push(`  ${k}: ${v}`);
+        }
+        if (d.postData) {
+          lines.push("Body:");
+          lines.push(String(d.postData).slice(0, 4000));
+        }
+        detail.textContent = lines.join("\n") || JSON.stringify(d, null, 2);
+        div.appendChild(detail);
+      });
+    }
+
     return div;
   }
 
@@ -179,11 +217,22 @@ document.addEventListener("DOMContentLoaded", () => {
     switch (entry.category) {
       case "error":
         return d.text || d.description || d.errorText || JSON.stringify(d);
-      case "network":
-        if (entry.type === "request") return `${d.method || "GET"} ${d.url || ""}`;
-        if (entry.type === "response") return `${d.status} ${d.url || ""}`;
+      case "network": {
+        const cookieN = Array.isArray(d.cookies) ? d.cookies.length : 0;
+        const headerN = Array.isArray(d.headers)
+          ? d.headers.length
+          : d.headers && typeof d.headers === "object"
+            ? Object.keys(d.headers).length
+            : 0;
+        const meta = [];
+        if (headerN) meta.push(`${headerN} hdr`);
+        if (cookieN) meta.push(`${cookieN} cookie`);
+        const suffix = meta.length ? ` [${meta.join(", ")}]` : "";
+        if (entry.type === "request") return `${d.method || "GET"} ${d.url || ""}${suffix}`;
+        if (entry.type === "response") return `${d.status} ${d.url || ""}${suffix}`;
         if (entry.type === "loading_failed") return `FAILED: ${d.errorText} ${d.requestId || ""}`;
         return JSON.stringify(d);
+      }
       case "console":
         return d.text || (d.args || []).join(" ") || JSON.stringify(d);
       case "dom":

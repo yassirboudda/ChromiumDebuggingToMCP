@@ -23,9 +23,10 @@ const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.3.2";
+const EXTENSION_VERSION = "1.3.3";
 const LAST_SESSION_KEY = "lastSession";
 const ACTIVE_SESSIONS_KEY = "activeRecordings";
+const LIVE_STATS_KEY = "liveStats";
 
 /** @type {Map<number, object>} */
 const activeSessions = new Map();
@@ -95,6 +96,12 @@ const NOISE_PATTERNS = [
   /braze\.com/i,
   /intercom\.io/i,
   /intercomcdn\.com/i,
+  // First-party telemetry that is rarely useful for automation HARs
+  /t\.indeed\.com\/signals/i,
+  /\/signals\/gnav/i,
+  /\/beacon\//i,
+  /\/pixel\./i,
+  /\/__utm\.gif/i,
 ];
 
 function isNoiseUrl(url) {
@@ -128,15 +135,25 @@ function updateBadge(tabId, session) {
 async function loadSettings() {
   const stored = await chrome.storage.local.get("settings");
   const merged = { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
-  // Migrate old installs that always pointed at localhost MCP
-  if (stored.settings && stored.settings.mcpEnabled === undefined) {
-    const url = (stored.settings.mcpUrl || "").trim();
-    merged.mcpEnabled = !!(url && url !== "http://127.0.0.1:9223" && url !== "http://localhost:9223");
-    if (!merged.mcpEnabled && (url === "http://127.0.0.1:9223" || url === "http://localhost:9223")) {
-      merged.mcpUrl = "";
+
+  // MCP is opt-in only. Clear leftover localhost defaults from older builds.
+  if (!merged._userSetMcp) {
+    const url = String(merged.mcpUrl || "").trim();
+    if (
+      !merged.mcpEnabled ||
+      !url ||
+      url === "http://127.0.0.1:9223" ||
+      url === "http://localhost:9223"
+    ) {
+      merged.mcpEnabled = false;
+      if (url === "http://127.0.0.1:9223" || url === "http://localhost:9223") {
+        merged.mcpUrl = "";
+      }
     }
   }
+  if (!String(merged.mcpUrl || "").trim()) merged.mcpEnabled = false;
   if (merged.filterNoiseTraffic === undefined) merged.filterNoiseTraffic = true;
+
   settingsCache = merged;
   return merged;
 }
@@ -144,6 +161,10 @@ async function loadSettings() {
 async function saveSettings(partial) {
   const current = await loadSettings();
   const next = { ...current, ...partial };
+  if (partial && ("mcpEnabled" in partial || "mcpUrl" in partial)) {
+    next._userSetMcp = true;
+  }
+  if (!String(next.mcpUrl || "").trim()) next.mcpEnabled = false;
   await chrome.storage.local.set({ settings: next });
   settingsCache = next;
   return next;
@@ -273,6 +294,7 @@ function recordEvent(tabId, category, type, data) {
     session.journal = session.journal.slice(-4000);
   }
   schedulePersistActive();
+  schedulePublishStats(tabId);
 }
 
 function modeWantsNetwork(mode) {
@@ -295,6 +317,7 @@ function createEmptySession(mode, extras = {}) {
     harEntries: [],
     networkRequestIds: new Set(),
     skippedNoise: new Set(),
+    pageCookies: [],
     startedAt: new Date().toISOString(),
     pageUrl: "",
     pageTitle: "",
@@ -303,44 +326,87 @@ function createEmptySession(mode, extras = {}) {
 }
 
 let persistTimer = null;
+let statsTimer = null;
+
 function schedulePersistActive() {
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     persistActiveSessions().catch(() => {});
-  }, 1200);
+  }, 4000);
+}
+
+function schedulePublishStats(tabId) {
+  if (statsTimer) return;
+  statsTimer = setTimeout(() => {
+    statsTimer = null;
+    for (const id of activeSessions.keys()) publishLiveStats(id);
+  }, 400);
+}
+
+function publishLiveStats(tabId) {
+  const session = activeSessions.get(tabId);
+  if (!session) return;
+  const journal = session.journal || [];
+  const harCount = buildHar(tabId).log.entries.length;
+  const payload = {
+    tabId,
+    active: true,
+    paused: !!session.paused,
+    mode: session.mode,
+    harCount,
+    networkCount: getNetworkStat(tabId),
+    logs: journal.length,
+    errors: journal.filter((e) => e.category === "error").length,
+    console: journal.filter((e) => e.category === "console").length,
+    ts: Date.now(),
+  };
+  chrome.storage.local.set({ [LIVE_STATS_KEY]: payload }).catch(() => {});
 }
 
 async function persistActiveSessions() {
   const dump = {};
   for (const [tabId, s] of activeSessions.entries()) {
+    // Persist compact HAR (headers+cookies, no bodies) + slim journal
+    const pending = [...s.harPending.values()]
+      .filter((e) => e.request?.url)
+      .map((e) => {
+        const har = toHarEntry(e);
+        if (har.response?.content) {
+          delete har.response.content.text;
+          delete har.response.content.encoding;
+        }
+        return har;
+      });
+    const finished = (s.harEntries || []).slice(-MAX_HAR_ENTRIES).map((e) => {
+      try {
+        const c = JSON.parse(JSON.stringify(e));
+        delete c._requestId;
+        if (c.response?.content) {
+          delete c.response.content.text;
+          delete c.response.content.encoding;
+        }
+        return c;
+      } catch {
+        return e;
+      }
+    });
     dump[String(tabId)] = {
       mode: s.mode,
       paused: !!s.paused,
       startedAt: s.startedAt,
       pageUrl: s.pageUrl,
       pageTitle: s.pageTitle,
-      journal: (s.journal || []).slice(-3000),
-      harEntries: (s.harEntries || []).slice(-MAX_HAR_ENTRIES).map((e) => {
-        try {
-          const c = JSON.parse(JSON.stringify(e));
-          delete c._requestId;
-          if (c.response?.content) {
-            delete c.response.content.text;
-            delete c.response.content.encoding;
-          }
-          return c;
-        } catch {
-          return e;
-        }
-      }),
-      networkIds: [...(s.networkRequestIds || [])],
+      pageCookies: s.pageCookies || [],
+      journal: compactJournalForStorage(s.journal || []).slice(-1500),
+      harEntries: [...finished, ...pending].slice(-MAX_HAR_ENTRIES),
+      networkIds: [...(s.networkRequestIds || [])].slice(-MAX_HAR_ENTRIES),
     };
   }
   try {
     await chrome.storage.session.set({ [ACTIVE_SESSIONS_KEY]: dump });
-  } catch {
-    // session storage may be unavailable in older builds — ignore
+  } catch (err) {
+    console.warn("[DevTools MCP Logger] persist failed:", err?.message || err);
   }
 }
 
@@ -391,6 +457,7 @@ async function hydrateRestoredSession(tabId) {
     if (saved.networkIds?.length) {
       for (const id of saved.networkIds) session.networkRequestIds.add(id);
     }
+    if (saved.pageCookies) session.pageCookies = saved.pageCookies;
   }
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -432,6 +499,87 @@ function headersToArray(headers) {
     name,
     value: String(value ?? ""),
   }));
+}
+
+function headerValue(headersArr, name) {
+  const n = name.toLowerCase();
+  const hit = (headersArr || []).find((h) => String(h.name).toLowerCase() === n);
+  return hit ? String(hit.value) : "";
+}
+
+/** Parse Cookie request header into HAR cookie objects */
+function cookiesFromCookieHeader(headersArr) {
+  const raw = headerValue(headersArr, "Cookie");
+  if (!raw) return [];
+  return raw
+    .split(";")
+    .map((part) => {
+      const idx = part.indexOf("=");
+      if (idx === -1) return null;
+      return {
+        name: part.slice(0, idx).trim(),
+        value: part.slice(idx + 1).trim(),
+      };
+    })
+    .filter(Boolean);
+}
+
+/** Parse Set-Cookie response headers */
+function cookiesFromSetCookie(headersArr) {
+  const out = [];
+  for (const h of headersArr || []) {
+    if (String(h.name).toLowerCase() !== "set-cookie") continue;
+    const raw = String(h.value || "");
+    const first = raw.split(";")[0];
+    const idx = first.indexOf("=");
+    if (idx === -1) continue;
+    out.push({
+      name: first.slice(0, idx).trim(),
+      value: first.slice(idx + 1).trim(),
+    });
+  }
+  return out;
+}
+
+function mergeHeaders(baseArr, extraArr) {
+  const map = new Map();
+  for (const h of [...(baseArr || []), ...(extraArr || [])]) {
+    if (!h?.name) continue;
+    map.set(String(h.name).toLowerCase(), { name: h.name, value: String(h.value ?? "") });
+  }
+  return [...map.values()];
+}
+
+function applyCookiesToEntry(entry) {
+  entry.request.cookies = cookiesFromCookieHeader(entry.request.headers);
+  const fromSet = cookiesFromSetCookie(entry.response.headers);
+  if (fromSet.length) entry.response.cookies = fromSet;
+}
+
+async function refreshPageCookies(tabId) {
+  const session = activeSessions.get(tabId);
+  if (!session) return;
+  try {
+    const urls = [];
+    if (session.pageUrl) urls.push(session.pageUrl);
+    const result = await chrome.debugger.sendCommand(
+      { tabId },
+      "Network.getCookies",
+      urls.length ? { urls } : {}
+    );
+    session.pageCookies = (result?.cookies || []).map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      expires: c.expires,
+      httpOnly: c.httpOnly,
+      secure: c.secure,
+      sameSite: c.sameSite,
+    }));
+  } catch {
+    // ignore — cookies still available from Cookie headers on each request
+  }
 }
 
 function parseQueryString(url) {
@@ -574,6 +722,7 @@ function finalizeHarEntry(session, requestId) {
     return;
   }
   entry._finished = true;
+  applyCookiesToEntry(entry);
 
   if (entry.monotime != null && entry._endMonotime != null) {
     entry.time = Math.max(0, (entry._endMonotime - entry.monotime) * 1000);
@@ -658,6 +807,7 @@ function buildHar(tabId) {
         },
       ],
       entries,
+      _pageCookies: session.pageCookies || [],
     },
   };
 }
@@ -703,17 +853,19 @@ function compactHarForStorage(har) {
 
 function compactJournalForStorage(journal) {
   const list = Array.isArray(journal) ? journal : [];
-  // Keep last 2000 events max in stored session
-  return list.slice(-2000).map((e) => {
+  return list.slice(-1500).map((e) => {
     const data = e.data || {};
-    // Drop bulky nested headers/stack from stored copy when huge
     const slim = { ...data };
-    if (slim.headers && typeof slim.headers === "object") {
-      const keys = Object.keys(slim.headers);
-      if (keys.length > 40) slim.headers = { _truncated: true, count: keys.length };
+    // Keep headers/cookies — required for agent/CLI exports after SW restart
+    if (Array.isArray(slim.headers) && slim.headers.length > 80) {
+      slim.headers = slim.headers.slice(0, 80);
+      slim.headersTruncated = true;
     }
-    if (Array.isArray(slim.stackTrace) && slim.stackTrace.length > 10) {
-      slim.stackTrace = slim.stackTrace.slice(0, 10);
+    if (Array.isArray(slim.stackTrace) && slim.stackTrace.length > 8) {
+      slim.stackTrace = slim.stackTrace.slice(0, 8);
+    }
+    if (typeof slim.postData === "string" && slim.postData.length > 4000) {
+      slim.postData = slim.postData.slice(0, 4000) + "…";
     }
     return { timestamp: e.timestamp, type: e.type, category: e.category, data: slim };
   });
@@ -812,6 +964,7 @@ function onDebuggerEvent(source, method, params) {
     entry.request.method = req.method || "GET";
     entry.request.url = req.url || "";
     entry.request.headers = headersToArray(req.headers);
+    entry.request.cookies = cookiesFromCookieHeader(entry.request.headers);
     entry.request.queryString = parseQueryString(req.url || "");
     entry.request.httpVersion = "HTTP/1.1";
     entry._resourceType = params.type;
@@ -826,6 +979,7 @@ function onDebuggerEvent(source, method, params) {
       entry.request.bodySize = new TextEncoder().encode(req.postData).length;
     }
     session.networkRequestIds.add(params.requestId);
+    schedulePublishStats(tabId);
 
     recordEvent(tabId, "network", "request", {
       requestId: params.requestId,
@@ -833,7 +987,30 @@ function onDebuggerEvent(source, method, params) {
       method: req.method,
       type: params.type,
       timestamp: params.timestamp,
+      headers: entry.request.headers,
+      cookies: entry.request.cookies,
+      postData: req.postData ? String(req.postData).slice(0, 8000) : undefined,
     });
+  } else if (method === "Network.requestWillBeSentExtraInfo") {
+    const entry = session.harPending.get(params.requestId);
+    if (!entry) return;
+    const extraHeaders = headersToArray(params.headers);
+    entry.request.headers = mergeHeaders(entry.request.headers, extraHeaders);
+    if (params.associatedCookies?.length) {
+      entry.request.cookies = params.associatedCookies
+        .filter((c) => c.cookie)
+        .map((c) => ({
+          name: c.cookie.name,
+          value: c.cookie.value,
+          domain: c.cookie.domain,
+          path: c.cookie.path,
+          httpOnly: c.cookie.httpOnly,
+          secure: c.cookie.secure,
+          sameSite: c.cookie.sameSite,
+        }));
+    } else {
+      entry.request.cookies = cookiesFromCookieHeader(entry.request.headers);
+    }
   } else if (method === "Network.responseReceived") {
     const res = params.response || {};
     if (shouldSkipNetworkUrl(res.url)) {
@@ -846,6 +1023,7 @@ function onDebuggerEvent(source, method, params) {
     entry.response.status = res.status || 0;
     entry.response.statusText = res.statusText || "";
     entry.response.headers = headersToArray(res.headers);
+    entry.response.cookies = cookiesFromSetCookie(entry.response.headers);
     entry.response.httpVersion = res.protocol || "HTTP/1.1";
     entry.response.redirectURL = res.headers?.location || res.headers?.Location || "";
     entry.response.content.mimeType = res.mimeType || "";
@@ -856,16 +1034,23 @@ function onDebuggerEvent(source, method, params) {
     entry._hasResponse = true;
     if (!entry.request.url && res.url) entry.request.url = res.url;
     session.networkRequestIds.add(params.requestId);
+    schedulePublishStats(tabId);
 
     recordEvent(tabId, "network", "response", {
       requestId: params.requestId,
       url: res.url,
       status: res.status,
       statusText: res.statusText,
-      headers: res.headers,
       mimeType: res.mimeType,
-      timing: res.timing,
+      headers: entry.response.headers,
+      cookies: entry.response.cookies,
     });
+  } else if (method === "Network.responseReceivedExtraInfo") {
+    const entry = session.harPending.get(params.requestId);
+    if (!entry) return;
+    const extraHeaders = headersToArray(params.headers);
+    entry.response.headers = mergeHeaders(entry.response.headers, extraHeaders);
+    entry.response.cookies = cookiesFromSetCookie(entry.response.headers);
   } else if (method === "Network.dataReceived") {
     const entry = session.harPending.get(params.requestId);
     if (entry && typeof params.dataLength === "number") {
@@ -1122,7 +1307,9 @@ async function attachToTab(tabId, mode = "both") {
   );
 
   await enableDomains(tabId, mode);
+  await refreshPageCookies(tabId);
   await persistActiveSessions();
+  publishLiveStats(tabId);
 
   if (isMcpConfigured()) {
     try {
@@ -1175,6 +1362,21 @@ async function detachFromTab(tabId) {
   activeSessions.delete(tabId);
   updateBadge(tabId, null);
   await clearActiveRecordingsStore();
+  chrome.storage.local
+    .set({
+      [LIVE_STATS_KEY]: {
+        tabId,
+        active: false,
+        hasLastSession: true,
+        harCount: capture.har?.log?.entries?.length || 0,
+        networkCount: capture.stats?.network || 0,
+        logs: capture.stats?.logs || 0,
+        errors: capture.stats?.errors || 0,
+        console: capture.stats?.console || 0,
+        ts: Date.now(),
+      },
+    })
+    .catch(() => {});
   return {
     success: true,
     saved: true,
@@ -1220,13 +1422,22 @@ function buildExportText(tabId, format) {
   const meta = session || lastSession || {};
   const pageUrl = meta.pageUrl || har.log.pages?.[0]?._url || "";
   const pageTitle = meta.pageTitle || har.log.pages?.[0]?.title || "";
+  const pageCookies = session?.pageCookies || har.log._pageCookies || lastSession?.har?.log?._pageCookies || [];
   const stamp = new Date().toISOString();
 
   if (format === "har") {
     const clean = JSON.parse(JSON.stringify(har));
     for (const e of clean.log.entries || []) {
       delete e._requestId;
+      // Ensure cookies arrays exist for agent tooling
+      if (e.request && !e.request.cookies) {
+        e.request.cookies = cookiesFromCookieHeader(e.request.headers || []);
+      }
+      if (e.response && !e.response.cookies) {
+        e.response.cookies = cookiesFromSetCookie(e.response.headers || []);
+      }
     }
+    if (!clean.log._pageCookies) clean.log._pageCookies = pageCookies;
     return {
       filename: `devtools-mcp-${stamp.replace(/[:.]/g, "-")}.har`,
       mime: "application/json",
@@ -1234,6 +1445,13 @@ function buildExportText(tabId, format) {
       entryCount: clean.log.entries.length,
     };
   }
+
+  const fmtHeaders = (headers) =>
+    (headers || []).map((h) => `  - ${h.name}: ${h.value}`).join("\n") || "  (none)";
+  const fmtCookies = (cookies) =>
+    (cookies || [])
+      .map((c) => `  - ${c.name}=${c.value}${c.domain ? ` (domain=${c.domain})` : ""}`)
+      .join("\n") || "  (none)";
 
   const lines = [];
   if (format === "md") {
@@ -1245,23 +1463,49 @@ function buildExportText(tabId, format) {
     lines.push(`- **HAR entries:** ${har.log.entries.length}`);
     lines.push(`- **Journal events:** ${journal.length}`);
     lines.push("");
+    lines.push(`## Page cookies (${pageCookies.length})`);
+    lines.push("");
+    lines.push("```");
+    lines.push(fmtCookies(pageCookies).replace(/^ {2}/gm, "") || "(none)");
+    lines.push("```");
+    lines.push("");
     if (har.log.entries.length) {
-      lines.push(`## Network (${har.log.entries.length})`);
+      lines.push(`## Network requests (${har.log.entries.length})`);
       lines.push("");
-      for (const e of har.log.entries) {
+      har.log.entries.forEach((e, i) => {
         const status = e.response?.status ?? "?";
         const method = e.request?.method || "GET";
         const url = e.request?.url || "";
-        const ms = typeof e.time === "number" ? `${Math.round(e.time)}ms` : "";
-        lines.push(`- \`${method}\` ${status} ${url} ${ms}`.trim());
-      }
-      lines.push("");
+        lines.push(`### ${i + 1}. \`${method}\` ${status} ${url}`);
+        lines.push("");
+        lines.push("**Request headers**");
+        lines.push("```");
+        lines.push(fmtHeaders(e.request?.headers).replace(/^ {2}/gm, ""));
+        lines.push("```");
+        lines.push("");
+        lines.push("**Request cookies**");
+        lines.push("```");
+        lines.push(fmtCookies(e.request?.cookies).replace(/^ {2}/gm, ""));
+        lines.push("```");
+        if (e.request?.postData?.text) {
+          lines.push("");
+          lines.push("**Request body**");
+          lines.push("```");
+          lines.push(String(e.request.postData.text).slice(0, 8000));
+          lines.push("```");
+        }
+        lines.push("");
+        lines.push("**Response headers**");
+        lines.push("```");
+        lines.push(fmtHeaders(e.response?.headers).replace(/^ {2}/gm, ""));
+        lines.push("```");
+        lines.push("");
+      });
     }
     lines.push(`## Journal (${journal.length})`);
     lines.push("");
     for (const e of journal) {
-      const summary = summarizeForExport(e);
-      lines.push(`- **[${e.timestamp}]** \`${e.category}/${e.type}\` — ${summary}`);
+      lines.push(`- **[${e.timestamp}]** \`${e.category}/${e.type}\` — ${summarizeForExport(e)}`);
     }
   } else {
     lines.push(`DevTools MCP Logger export`);
@@ -1271,14 +1515,26 @@ function buildExportText(tabId, format) {
     lines.push(`HAR entries: ${har.log.entries.length}`);
     lines.push(`Journal events: ${journal.length}`);
     lines.push("");
-    lines.push("--- Network ---");
-    for (const e of har.log.entries) {
-      lines.push(
-        `${e.request?.method || "GET"} ${e.response?.status ?? "?"} ${e.request?.url || ""}`
-      );
-    }
+    lines.push("=== PAGE COOKIES ===");
+    lines.push(fmtCookies(pageCookies).replace(/^ {2}/gm, "") || "(none)");
     lines.push("");
-    lines.push("--- Journal ---");
+    lines.push("=== NETWORK ===");
+    har.log.entries.forEach((e, i) => {
+      lines.push("");
+      lines.push(`--- #${i + 1} ${e.request?.method || "GET"} ${e.response?.status ?? "?"} ${e.request?.url || ""}`);
+      lines.push("Request headers:");
+      lines.push(fmtHeaders(e.request?.headers).replace(/^ {2}/gm, ""));
+      lines.push("Request cookies:");
+      lines.push(fmtCookies(e.request?.cookies).replace(/^ {2}/gm, ""));
+      if (e.request?.postData?.text) {
+        lines.push("Request body:");
+        lines.push(String(e.request.postData.text).slice(0, 8000));
+      }
+      lines.push("Response headers:");
+      lines.push(fmtHeaders(e.response?.headers).replace(/^ {2}/gm, ""));
+    });
+    lines.push("");
+    lines.push("=== JOURNAL ===");
     for (const e of journal) {
       lines.push(`[${e.timestamp}] [${e.category}] ${e.type}: ${summarizeForExport(e)}`);
     }
@@ -1289,7 +1545,7 @@ function buildExportText(tabId, format) {
     filename: `devtools-mcp-${stamp.replace(/[:.]/g, "-")}.${ext}`,
     mime: format === "md" ? "text/markdown" : "text/plain",
     content: lines.join("\n"),
-    entryCount: journal.length + har.log.entries.length,
+    entryCount: Math.max(journal.length, har.log.entries.length),
   };
 }
 
@@ -1530,8 +1786,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.action === "export") {
-    downloadExport(msg.tabId, msg.format || "har").then(sendResponse);
-    return true;
+    // Ack immediately so the popup port doesn't close while we build the file
+    const format = msg.format || "har";
+    const tabId = msg.tabId;
+    sendResponse({ success: true, started: true, message: "Building export…" });
+    downloadExport(tabId, format)
+      .then((result) => {
+        chrome.storage.local.set({ lastExportResult: { ...result, ts: Date.now() } });
+        if (!result.success) {
+          console.warn("[DevTools MCP Logger] export failed:", result.error);
+        }
+      })
+      .catch((err) => {
+        chrome.storage.local.set({
+          lastExportResult: { success: false, error: err.message, ts: Date.now() },
+        });
+      });
+    return false;
   }
   if (msg.action === "clearHar" || msg.action === "clearLastSession") {
     const session = activeSessions.get(msg.tabId);
