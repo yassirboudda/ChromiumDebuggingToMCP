@@ -148,7 +148,7 @@ const NOISE_PATTERNS = [
 
 /** Static frontend assets — dominate Indeed HARs, useless for CLI/API replay */
 const STATIC_ASSET_RE =
-  /\.(?:js|mjs|css|map|woff2?|ttf|eot|png|jpe?g|gif|svg|webp|ico|avif)(?:\?|#|$)/i;
+  /\.(?:js|mjs|css|map|woff2?|ttf|eot|png|jpe?g|gif|svg|webp|ico|avif|po\.json)(?:\?|#|$)/i;
 const STATIC_NAME_RE =
   /(?:^|\/)(?:remoteEntry|vendor|chunk|bundle|main|polyfill)[^/]*\.js(?:\?|#|$)/i;
 
