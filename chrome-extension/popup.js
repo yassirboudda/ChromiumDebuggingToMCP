@@ -167,34 +167,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     exportMenu.classList.add("hidden");
     const format = btn.dataset.format;
     exportBtn.disabled = true;
-    const resp = await send({ action: "export", tabId: currentTabId, format });
-    if (!resp?.success && !resp?.started) {
-      exportBtn.disabled = false;
-      alert(resp?.error || "Export failed");
-      return;
-    }
-    // Background builds + downloads asynchronously; wait for result flag
-    const started = Date.now();
-    const waitResult = async () => {
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        const stored = await chrome.storage.local.get("lastExportResult");
-        const result = stored.lastExportResult;
-        if (result && result.ts >= started - 500) {
-          exportBtn.disabled = false;
-          if (!result.success) {
-            alert(result.error || "Export failed");
-          } else if (result.via === "message" && result.content) {
-            downloadBlob(result.filename, result.mime, result.content);
-          }
-          // else chrome.downloads save dialog already shown
-          return;
-        }
+    try {
+      const resp = await send({ action: "export", tabId: currentTabId, format });
+      if (!resp?.success) {
+        alert(resp?.error || "Export failed");
+        return;
       }
+      if (!resp.exportId) {
+        alert("Export prepared but no file id returned");
+        return;
+      }
+      const saved = await downloadExportFromIdb(resp.exportId);
+      // optional toast via alert only on tiny success — keep quiet
+      console.info("[DevTools MCP Logger] exported", saved);
+    } catch (err) {
+      alert(err?.message || "Export failed");
+    } finally {
       exportBtn.disabled = false;
-      // No result yet — download may still have opened
-    };
-    waitResult();
+    }
   });
 
   settingsBtn.addEventListener("click", () => {

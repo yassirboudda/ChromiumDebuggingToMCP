@@ -27,28 +27,26 @@ document.addEventListener("DOMContentLoaded", () => {
   const toast = document.getElementById("copy-toast");
 
   function downloadExport(format) {
-    const started = Date.now();
     chrome.runtime.sendMessage({ action: "export", tabId, format }, async (resp) => {
       if (chrome.runtime.lastError) {
         showToast(chrome.runtime.lastError.message);
         return;
       }
-      if (!resp?.success && !resp?.started) {
-        showToast(resp?.error || "Export failed");
-        return;
-      }
-      showToast("Building export…");
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        const stored = await chrome.storage.local.get("lastExportResult");
-        const result = stored.lastExportResult;
-        if (result && result.ts >= started - 500) {
-          if (!result.success) showToast(result.error || "Export failed");
-          else showToast(`Exported ${result.filename || format}`);
+      try {
+        if (!resp?.success) {
+          showToast(resp?.error || "Export failed");
           return;
         }
+        if (!resp.exportId) {
+          showToast("Export missing file id");
+          return;
+        }
+        showToast("Saving…");
+        const saved = await downloadExportFromIdb(resp.exportId);
+        showToast(`Exported ${saved.filename || format}`);
+      } catch (err) {
+        showToast(err?.message || "Export failed");
       }
-      showToast("Export started (check downloads)");
     });
   }
 

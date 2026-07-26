@@ -6,6 +6,8 @@
  * HAR is built from Network CDP events (pending + finished).
  */
 
+importScripts("idb-export.js");
+
 const DEFAULT_SETTINGS = {
   mcpEnabled: false,
   mcpUrl: "",
@@ -23,7 +25,7 @@ const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.3.3";
+const EXTENSION_VERSION = "1.3.4";
 const LAST_SESSION_KEY = "lastSession";
 const ACTIVE_SESSIONS_KEY = "activeRecordings";
 const LIVE_STATS_KEY = "liveStats";
@@ -1549,7 +1551,7 @@ function buildExportText(tabId, format) {
   };
 }
 
-async function downloadExport(tabId, format) {
+async function prepareExport(tabId, format) {
   const result = buildExportText(tabId, format);
   if (format === "har" && result.entryCount === 0) {
     return {
@@ -1561,36 +1563,22 @@ async function downloadExport(tabId, format) {
     return { success: false, error: "Nothing to export. Record a session first." };
   }
 
-  const blob = new Blob([result.content], { type: result.mime });
-  const url = URL.createObjectURL(blob);
-  try {
-    const downloadId = await chrome.downloads.download({
-      url,
-      filename: result.filename,
-      saveAs: true,
-      conflictAction: "uniquify",
-    });
-    return {
-      success: true,
-      downloadId,
-      filename: result.filename,
-      entryCount: result.entryCount,
-    };
-  } catch (err) {
-    // Fallback: return content only if small enough (< ~3MB)
-    if (result.content.length < 3_000_000) {
-      return { success: true, ...result, via: "message" };
-    }
-    return { success: false, error: err.message || "Download failed" };
-  } finally {
-    setTimeout(() => {
-      try {
-        URL.revokeObjectURL(url);
-      } catch {
-        // ignore
-      }
-    }, 60_000);
-  }
+  const exportId = `export_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  await idbPutExport(exportId, {
+    filename: result.filename,
+    mime: result.mime,
+    content: result.content,
+    entryCount: result.entryCount,
+  });
+
+  return {
+    success: true,
+    exportId,
+    filename: result.filename,
+    mime: result.mime,
+    entryCount: result.entryCount,
+    bytes: result.content.length,
+  };
 }
 
 function summarizeForExport(entry) {
@@ -1786,23 +1774,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.action === "export") {
-    // Ack immediately so the popup port doesn't close while we build the file
-    const format = msg.format || "har";
-    const tabId = msg.tabId;
-    sendResponse({ success: true, started: true, message: "Building export…" });
-    downloadExport(tabId, format)
+    prepareExport(msg.tabId, msg.format || "har")
       .then((result) => {
         chrome.storage.local.set({ lastExportResult: { ...result, ts: Date.now() } });
-        if (!result.success) {
-          console.warn("[DevTools MCP Logger] export failed:", result.error);
-        }
+        sendResponse(result);
       })
       .catch((err) => {
-        chrome.storage.local.set({
-          lastExportResult: { success: false, error: err.message, ts: Date.now() },
-        });
+        const fail = { success: false, error: err.message || String(err), ts: Date.now() };
+        chrome.storage.local.set({ lastExportResult: fail });
+        sendResponse(fail);
       });
-    return false;
+    return true;
   }
   if (msg.action === "clearHar" || msg.action === "clearLastSession") {
     const session = activeSessions.get(msg.tabId);
