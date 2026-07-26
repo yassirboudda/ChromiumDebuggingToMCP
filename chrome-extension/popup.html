@@ -44,9 +44,9 @@
       <h3>Capture</h3>
       <label class="check-field">
         <input id="filter-noise" type="checkbox" checked>
-        <span>Skip analytics &amp; tracking traffic</span>
+        <span>Skip analytics, tracking &amp; static assets</span>
       </label>
-      <p class="settings-hint">Filters Google Analytics, ads, Hotjar, Facebook pixel, DoubleClick, etc. On by default — keeps HAR useful for agents/CLIs.</p>
+      <p class="settings-hint">Filters GA/ads pixels, Datadog RUM, Podscribe, beacons, and JS/CSS CDN files. Keeps API/GraphQL calls + cookies for agents/CLIs.</p>
 
       <h3>MCP endpoint (optional)</h3>
       <label class="check-field">
@@ -168,7 +168,7 @@
     </div>
 
     <div class="footer">
-      <small>v1.3.4 · Large HAR export via IndexedDB · MCP optional</small>
+      <small>v1.3.5 · Lean HAR for agents · MCP optional</small>
     </div>
   </div>
 

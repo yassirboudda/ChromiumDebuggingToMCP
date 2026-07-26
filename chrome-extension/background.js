@@ -17,7 +17,7 @@ const DEFAULT_SETTINGS = {
   authPassword: "",
   authHeaderName: "Authorization",
   authHeaderValue: "",
-  /** Skip analytics / ads / trackers in HAR + network journal (default on) */
+  /** Skip analytics / ads / trackers / static assets in HAR (default on) */
   filterNoiseTraffic: true,
 };
 
@@ -25,7 +25,7 @@ const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.3.4";
+const EXTENSION_VERSION = "1.3.5";
 const LAST_SESSION_KEY = "lastSession";
 const ACTIVE_SESSIONS_KEY = "activeRecordings";
 const LIVE_STATS_KEY = "liveStats";
@@ -42,21 +42,38 @@ const settingsReady = loadSettings().then((s) => {
   return s;
 });
 
-/** Domains/paths that are usually useless for agent automation HAR */
+/** Domains/paths that are usually useless for agent automation HARs */
 const NOISE_PATTERNS = [
+  // Google Analytics / Ads / Tag Manager
   /google-analytics\.com/i,
+  /analytics\.google\.com/i,
   /googletagmanager\.com/i,
   /googleadservices\.com/i,
   /googlesyndication\.com/i,
   /doubleclick\.net/i,
   /adservice\.google\./i,
   /pagead2\.googlesyndication/i,
-  /google\.com\/pagead/i,
-  /google\.com\/ads/i,
+  /google\.[a-z.]+\/pagead/i,
+  /google\.[a-z.]+\/ads\//i,
+  /\/g\/collect/i,
+  /\/ads\/ga-audiences/i,
+  /csp\.withgoogle\.com/i,
+  /google\.com\/ccm\//i,
+
+  // Meta / social pixels
   /facebook\.net/i,
   /facebook\.com\/tr/i,
   /facebook\.com\/privacy_sandbox/i,
   /connect\.facebook\.net/i,
+  /twitter\.com\/i\/adsct/i,
+  /ads-twitter\.com/i,
+  /linkedin\.com\/px/i,
+  /px\.ads\.linkedin/i,
+  /snap\.licdn\.com/i,
+  /bat\.bing\.com/i,
+  /analytics\.tiktok\.com/i,
+
+  // Session replay / product analytics
   /hotjar\.com/i,
   /static\.hotjar/i,
   /clarity\.ms/i,
@@ -65,8 +82,32 @@ const NOISE_PATTERNS = [
   /amplitude\.com/i,
   /fullstory\.com/i,
   /mouseflow\.com/i,
+  /heap-api\.com/i,
+  /heapanalytics\.com/i,
+  /crazyegg\.com/i,
+  /optimizely\.com/i,
+  /yieldify\.com/i,
+  /braze\.com/i,
+  /intercom\.io/i,
+  /intercomcdn\.com/i,
+
+  // APM / RUM / error tracking
   /newrelic\.com/i,
   /nr-data\.net/i,
+  /sentry\.io/i,
+  /bugsnag\.com/i,
+  /datadoghq\./i,
+  /datadog-rum/i,
+  /browser-intake-datadoghq/i,
+  /\/api\/v2\/rum/i,
+  /ddsource=browser/i,
+  /pingdom\.net/i,
+  /rum\.hlx\./i,
+  /cloudflareinsights\.com/i,
+  /static\.cloudflareinsights/i,
+  /a\.nel\.cloudflare\.com/i,
+
+  // Ad / affiliate / consent / podcast attribution
   /scorecardresearch\.com/i,
   /quantserve\.com/i,
   /outbrain\.com/i,
@@ -74,42 +115,60 @@ const NOISE_PATTERNS = [
   /adsystem\.amazon/i,
   /adnxs\.com/i,
   /criteo\.com/i,
-  /twitter\.com\/i\/adsct/i,
-  /ads-twitter\.com/i,
-  /linkedin\.com\/px/i,
-  /px\.ads\.linkedin/i,
-  /snap\.licdn\.com/i,
-  /bat\.bing\.com/i,
-  /analytics\.tiktok\.com/i,
-  /sentry\.io/i,
-  /bugsnag\.com/i,
-  /browser-intake-datadoghq/i,
   /cdn\.cookielaw\.org/i,
   /onetrust\.com/i,
-  /optimizely\.com/i,
-  /crazyegg\.com/i,
-  /heap-api\.com/i,
-  /heapanalytics\.com/i,
-  /pingdom\.net/i,
-  /rum\.hlx\./i,
-  /cloudflareinsights\.com/i,
-  /static\.cloudflareinsights/i,
-  /yieldify\.com/i,
-  /braze\.com/i,
-  /intercom\.io/i,
-  /intercomcdn\.com/i,
-  // First-party telemetry that is rarely useful for automation HARs
+  /pdscrb\.com/i,
+  /podscribe\.com/i,
+  /branch\.io/i,
+  /app\.link/i,
+  /appsflyer\.com/i,
+  /adjust\.com/i,
+  /kochava\.com/i,
+  /singular\.net/i,
+  /mparticle\.com/i,
+  /rudderlabs?\.com/i,
+  /pendo\.io/i,
+  /walkme\.com/i,
+  /qualtrics\.com/i,
+
+  // Indeed / first-party telemetry (keep apis.indeed.com GraphQL)
   /t\.indeed\.com\/signals/i,
   /\/signals\/gnav/i,
+  /one-host-datadog-rum\.indeed\.com/i,
+  /encserv\.indeed\.com\/sse\//i,
+
+  // Generic beacons / pixels
   /\/beacon\//i,
   /\/pixel\./i,
   /\/__utm\.gif/i,
+  /\/telemetry\//i,
+  /\/client-event/i,
+  /\/client_event/i,
 ];
+
+/** Static frontend assets — dominate Indeed HARs, useless for CLI/API replay */
+const STATIC_ASSET_RE =
+  /\.(?:js|mjs|css|map|woff2?|ttf|eot|png|jpe?g|gif|svg|webp|ico|avif)(?:\?|#|$)/i;
+const STATIC_NAME_RE =
+  /(?:^|\/)(?:remoteEntry|vendor|chunk|bundle|main|polyfill)[^/]*\.js(?:\?|#|$)/i;
 
 function isNoiseUrl(url) {
   if (!url || typeof url !== "string") return false;
   if (url.startsWith("data:") || url.startsWith("blob:")) return true;
-  return NOISE_PATTERNS.some((re) => re.test(url));
+  if (NOISE_PATTERNS.some((re) => re.test(url))) return true;
+  try {
+    const u = new URL(url);
+    // Never drop real API/GraphQL hosts
+    if (/apis\.|\/graphql|\/api\//i.test(u.hostname + u.pathname)) {
+      return false;
+    }
+    if (STATIC_ASSET_RE.test(u.pathname) || STATIC_NAME_RE.test(u.pathname)) {
+      return true;
+    }
+  } catch {
+    if (STATIC_ASSET_RE.test(url) || STATIC_NAME_RE.test(url)) return true;
+  }
+  return false;
 }
 
 function shouldSkipNetworkUrl(url) {
