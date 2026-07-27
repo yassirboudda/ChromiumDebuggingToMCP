@@ -21,7 +21,7 @@ A Chrome extension + MCP server that captures browser activity (network requests
 
 ## Features
 
-### Chrome Extension (v1.3.2)
+### Chrome Extension (v1.4.0)
 - **Three recording modes** per tab:
   - **Logs** — console, errors, performance, sources
   - **Network** — HTTP traffic only (HAR-ready)
@@ -29,10 +29,15 @@ A Chrome extension + MCP server that captures browser activity (network requests
 - **Pause / Resume / Stop** while attached (pause keeps debugger attached)
 - **Skip analytics & tracking** (default on): drops GA, ads, Hotjar, Facebook pixel, DoubleClick, etc. so exports stay useful for agents/CLIs
 - **Export** capture as **HAR**, **Markdown (.md)**, or **Text (.txt)** (works offline / after stop; only the last session is kept)
-- **MCP endpoint optional** (⚙): off by default; enable + URL + auth only if you want remote event shipping
+- **Optional outputs** (⚙): off by default
+  - MCP endpoint
+  - Hermes local bridge webhook
+  - OpenClaw local bridge webhook
+  - per-output URL + optional auth header saved locally
 - **Recording indicator** — red `REC` badge, yellow `PAUS` when paused
 - Survives MV3 service-worker restarts while the debugger stays attached
 - **Log Journal** window with filters, search, copy, and multi-format export
+- `chrome.storage` is used for saved endpoint settings, filters, live stats, and the last session snapshot
 
 ### MCP Server
 - Exposes tools for GitHub Copilot:
@@ -91,7 +96,7 @@ This starts the MCP server and launches Chrome with the extension pre-loaded.
 
 ## Usage
 
-1. Optionally start the MCP server (`node mcp-server/server.js`) or configure a remote endpoint under ⚙
+1. Optionally start the MCP server (`node mcp-server/server.js`) or configure MCP / Hermes / OpenClaw outputs under ⚙
 2. Open any page → click the extension icon
 3. Choose **Logs**, **Network**, or **Both**
 4. Browse / interact — use **Pause** to hold or **Stop** to detach

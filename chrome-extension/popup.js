@@ -193,6 +193,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("auth-type").addEventListener("change", syncAuthFields);
   document.getElementById("mcp-enabled").addEventListener("change", syncMcpFields);
+  document.getElementById("hermes-enabled").addEventListener("change", syncBridgeFields);
+  document.getElementById("openclaw-enabled").addEventListener("change", syncBridgeFields);
 
   document.getElementById("settings-save").addEventListener("click", async () => {
     settingsMsg.textContent = "Saving…";
@@ -301,8 +303,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("auth-header-name").value = s.authHeaderName || "Authorization";
     document.getElementById("auth-header-value").value = s.authHeaderValue || "";
     document.getElementById("filter-noise").checked = s.filterNoiseTraffic !== false;
+    document.getElementById("hermes-enabled").checked = !!s.hermesEnabled;
+    document.getElementById("hermes-url").value =
+      s.hermesUrl || "http://127.0.0.1:16319/devtools-capture";
+    document.getElementById("hermes-header-name").value = s.hermesHeaderName || "";
+    document.getElementById("hermes-header-value").value = s.hermesHeaderValue || "";
+    document.getElementById("openclaw-enabled").checked = !!s.openclawEnabled;
+    document.getElementById("openclaw-url").value =
+      s.openclawUrl || "http://127.0.0.1:18792/devtools-capture";
+    document.getElementById("openclaw-header-name").value = s.openclawHeaderName || "";
+    document.getElementById("openclaw-header-value").value = s.openclawHeaderValue || "";
     syncAuthFields();
     syncMcpFields();
+    syncBridgeFields();
   }
 
   function readSettingsFromForm() {
@@ -316,6 +329,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       authHeaderName: document.getElementById("auth-header-name").value.trim() || "Authorization",
       authHeaderValue: document.getElementById("auth-header-value").value,
       filterNoiseTraffic: document.getElementById("filter-noise").checked,
+      hermesEnabled: document.getElementById("hermes-enabled").checked,
+      hermesUrl: document.getElementById("hermes-url").value.trim(),
+      hermesHeaderName: document.getElementById("hermes-header-name").value.trim(),
+      hermesHeaderValue: document.getElementById("hermes-header-value").value,
+      openclawEnabled: document.getElementById("openclaw-enabled").checked,
+      openclawUrl: document.getElementById("openclaw-url").value.trim(),
+      openclawHeaderName: document.getElementById("openclaw-header-name").value.trim(),
+      openclawHeaderValue: document.getElementById("openclaw-header-value").value,
     };
   }
 
@@ -330,6 +351,15 @@ document.addEventListener("DOMContentLoaded", async () => {
     const on = document.getElementById("mcp-enabled").checked;
     document.getElementById("mcp-fields").classList.toggle("hidden", !on);
     document.getElementById("settings-test").disabled = !on;
+  }
+
+  function syncBridgeFields() {
+    document
+      .getElementById("hermes-fields")
+      .classList.toggle("hidden", !document.getElementById("hermes-enabled").checked);
+    document
+      .getElementById("openclaw-fields")
+      .classList.toggle("hidden", !document.getElementById("openclaw-enabled").checked);
   }
 
   function updateHarCount(count) {

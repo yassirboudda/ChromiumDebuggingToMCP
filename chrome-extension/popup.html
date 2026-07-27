@@ -99,6 +99,44 @@
         <button id="settings-save" class="btn btn-activate">Save</button>
         <button id="settings-test" class="btn btn-secondary">Test MCP</button>
       </div>
+      <h3>Local agent bridges (optional)</h3>
+      <label class="check-field">
+        <input id="hermes-enabled" type="checkbox">
+        <span>POST captures to Hermes bridge</span>
+      </label>
+      <div id="hermes-fields" class="mcp-fields hidden">
+        <label class="field">
+          <span>Hermes URL</span>
+          <input id="hermes-url" type="url" placeholder="http://127.0.0.1:16319/devtools-capture" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Optional header name</span>
+          <input id="hermes-header-name" type="text" placeholder="Authorization" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Optional header value</span>
+          <input id="hermes-header-value" type="password" placeholder="Bearer …" autocomplete="off">
+        </label>
+      </div>
+      <label class="check-field">
+        <input id="openclaw-enabled" type="checkbox">
+        <span>POST captures to OpenClaw bridge</span>
+      </label>
+      <div id="openclaw-fields" class="mcp-fields hidden">
+        <label class="field">
+          <span>OpenClaw URL</span>
+          <input id="openclaw-url" type="url" placeholder="http://127.0.0.1:18792/devtools-capture" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Optional header name</span>
+          <input id="openclaw-header-name" type="text" placeholder="x-openclaw-relay-token" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Optional header value</span>
+          <input id="openclaw-header-value" type="password" autocomplete="off">
+        </label>
+      </div>
+      <p class="settings-hint">These bridges receive JSON POST payloads for `meta`, `events`, and final `session` captures. Settings are saved locally so you do not have to re-enter endpoints or tokens.</p>
       <div id="settings-msg" class="settings-msg"></div>
     </div>
 
@@ -168,7 +206,7 @@
     </div>
 
     <div class="footer">
-      <small>v1.3.5 · Lean HAR for agents · MCP optional</small>
+      <small>v1.4.0 · MCP + Hermes/OpenClaw bridges · local settings saved</small>
     </div>
   </div>
 

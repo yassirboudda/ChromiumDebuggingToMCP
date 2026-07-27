@@ -17,6 +17,14 @@ const DEFAULT_SETTINGS = {
   authPassword: "",
   authHeaderName: "Authorization",
   authHeaderValue: "",
+  hermesEnabled: false,
+  hermesUrl: "http://127.0.0.1:16319/devtools-capture",
+  hermesHeaderName: "",
+  hermesHeaderValue: "",
+  openclawEnabled: false,
+  openclawUrl: "http://127.0.0.1:18792/devtools-capture",
+  openclawHeaderName: "",
+  openclawHeaderValue: "",
   /** Skip analytics / ads / trackers / static assets in HAR (default on) */
   filterNoiseTraffic: true,
 };
@@ -25,7 +33,7 @@ const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.3.5";
+const EXTENSION_VERSION = "1.4.0";
 const LAST_SESSION_KEY = "lastSession";
 const ACTIVE_SESSIONS_KEY = "activeRecordings";
 const LIVE_STATS_KEY = "liveStats";
@@ -235,6 +243,30 @@ function mcpBaseUrl(settings) {
   return String(settings.mcpUrl || "").replace(/\/$/, "");
 }
 
+function webhookUrl(kind, settings) {
+  return String(settings[`${kind}Url`] || "").trim();
+}
+
+function isWebhookConfigured(kind, settings = settingsCache) {
+  return !!(settings[`${kind}Enabled`] && webhookUrl(kind, settings));
+}
+
+function buildWebhookHeaders(kind, settings) {
+  const headers = { "Content-Type": "application/json" };
+  const headerName = String(settings[`${kind}HeaderName`] || "").trim();
+  const headerValue = String(settings[`${kind}HeaderValue`] || "");
+  if (headerName && headerValue) headers[headerName] = headerValue;
+  return headers;
+}
+
+function hasAnyLiveOutput(settings = settingsCache) {
+  return (
+    isMcpConfigured(settings) ||
+    isWebhookConfigured("hermes", settings) ||
+    isWebhookConfigured("openclaw", settings)
+  );
+}
+
 function buildAuthHeaders(settings) {
   const headers = { "Content-Type": "application/json" };
   switch (settings.authType) {
@@ -281,6 +313,32 @@ async function sendToMcpServer(path, method, body) {
   }
 }
 
+async function postToWebhook(kind, payload) {
+  try {
+    const settings = await loadSettings();
+    if (!isWebhookConfigured(kind, settings)) return null;
+    const resp = await fetch(webhookUrl(kind, settings), {
+      method: "POST",
+      headers: buildWebhookHeaders(kind, settings),
+      body: JSON.stringify({
+        source: "DevTools MCP Logger",
+        version: EXTENSION_VERSION,
+        target: kind,
+        ...payload,
+      }),
+    });
+    const text = await resp.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: resp.ok, status: resp.status, body: text };
+    }
+  } catch (err) {
+    console.warn(`[DevTools MCP Logger] ${kind} webhook failed:`, err.message);
+    return null;
+  }
+}
+
 async function checkMcpServer() {
   const settings = await loadSettings();
   if (!isMcpConfigured(settings)) {
@@ -310,16 +368,28 @@ async function checkMcpServer() {
 async function flushEvents(tabId) {
   const session = activeSessions.get(tabId);
   if (!session || session.eventBuffer.length === 0) return;
-  if (!isMcpConfigured()) {
+  if (!hasAnyLiveOutput()) {
     session.eventBuffer.length = 0;
     return;
   }
 
   const events = session.eventBuffer.splice(0, MAX_BATCH_SIZE);
-  await sendToMcpServer("/events", "POST", {
+  const meta = {
+    kind: "events",
     tabId: String(tabId),
+    pageUrl: session.pageUrl || "",
+    pageTitle: session.pageTitle || "",
+    mode: session.mode,
     events,
-  });
+  };
+  await Promise.allSettled([
+    sendToMcpServer("/events", "POST", {
+      tabId: String(tabId),
+      events,
+    }),
+    postToWebhook("hermes", meta),
+    postToWebhook("openclaw", meta),
+  ]);
 }
 
 function startFlushTimer(tabId) {
@@ -1384,6 +1454,22 @@ async function attachToTab(tabId, mode = "both") {
       // ignore
     }
   }
+  await Promise.allSettled([
+    postToWebhook("hermes", {
+      kind: "meta",
+      tabId: String(tabId),
+      pageUrl,
+      pageTitle,
+      mode,
+    }),
+    postToWebhook("openclaw", {
+      kind: "meta",
+      tabId: String(tabId),
+      pageUrl,
+      pageTitle,
+      mode,
+    }),
+  ]);
 
   startFlushTimer(tabId);
   updateBadge(tabId, activeSessions.get(tabId));
@@ -1413,6 +1499,18 @@ async function detachFromTab(tabId) {
   stopFlushTimer(tabId);
   await flushEvents(tabId);
   await sendToMcpServer(`/session/${tabId}`, "DELETE");
+  await Promise.allSettled([
+    postToWebhook("hermes", {
+      kind: "session",
+      tabId: String(tabId),
+      capture,
+    }),
+    postToWebhook("openclaw", {
+      kind: "session",
+      tabId: String(tabId),
+      capture,
+    }),
+  ]);
 
   try {
     await chrome.debugger.detach({ tabId });
@@ -1881,6 +1979,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             permission: perm,
           });
           return;
+        }
+      }
+      for (const kind of ["hermes", "openclaw"]) {
+        if (next[`${kind}Enabled`] && next[`${kind}Url`]) {
+          const perm = await ensureHostPermission(next[`${kind}Url`]);
+          if (!perm.granted) {
+            sendResponse({
+              success: false,
+              error: perm.error || `Host permission denied for ${kind} endpoint`,
+              permission: perm,
+            });
+            return;
+          }
         }
       }
       const saved = await saveSettings(next);
