@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "DevTools MCP Logger",
-  "description": "Record logs and/or network traffic via CDP. Export HAR, Markdown, or text. Optional MCP endpoint with auth.",
-  "version": "1.4.0",
+  "description": "Record logs and/or network across pages until you Stop. Export HAR/Markdown/text. Optional MCP, Hermes, OpenClaw bridges.",
+  "version": "1.5.0",
   "permissions": [
     "debugger",
     "activeTab",

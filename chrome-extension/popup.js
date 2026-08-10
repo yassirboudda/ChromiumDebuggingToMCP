@@ -77,7 +77,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes.liveStats) return;
     const s = changes.liveStats.newValue;
-    if (!s || (s.tabId != null && s.tabId !== currentTabId)) return;
+    if (!s) return;
+    // Accept stats for this tab, or follow-recording while awaiting a replacement page
+    if (s.tabId != null && s.tabId !== currentTabId && !s.following && !s.awaitingTab) return;
     applyLiveStats(s);
   });
   chrome.storage.local.get("liveStats").then((stored) => {
@@ -382,7 +384,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     hasLastSession = !!resp.hasLastSession;
     if (resp.active) {
-      setActiveState(true, resp.mode, resp.paused);
+      setActiveState(true, resp.mode, resp.paused, {
+        awaitingTab: !!resp.awaitingTab,
+        following: !!resp.following,
+        tip: resp.tip,
+      });
+      if (resp.stats) applyStats(resp.stats);
+      updateHarCount(resp.harCount || 0);
     } else {
       setActiveState(false);
       if (resp.stats) {
@@ -403,19 +411,27 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
-  function setPausedUi(paused, mode) {
+  function setPausedUi(paused, mode, extras = {}) {
     isPaused = !!paused;
     currentMode = mode || currentMode;
     sessionLabel.classList.remove("hidden");
-    sessionLabel.textContent = isPaused
-      ? `Paused · ${modeLabel(currentMode)}`
-      : `Recording · ${modeLabel(currentMode)}`;
+    if (extras.awaitingTab) {
+      sessionLabel.textContent = `Waiting for next page · ${modeLabel(currentMode)}`;
+    } else {
+      sessionLabel.textContent = isPaused
+        ? `Paused · ${modeLabel(currentMode)}`
+        : `Recording · ${modeLabel(currentMode)}`;
+    }
     pauseText.textContent = isPaused ? "Resume" : "Pause";
     pauseBtn.classList.toggle("is-paused", isPaused);
     pauseBtn.title = isPaused ? "Recording is paused — click to resume" : "Pause recording";
+    if (recordTip && extras.tip) {
+      recordTip.textContent = extras.tip;
+      recordTip.classList.remove("hidden");
+    }
   }
 
-  function setActiveState(active, mode = null, paused = false) {
+  function setActiveState(active, mode = null, paused = false, extras = {}) {
     isActive = active;
     currentMode = mode;
     isPaused = !!paused;
@@ -425,10 +441,17 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     if (active) {
       statsEl.classList.remove("hidden");
-      setPausedUi(paused, mode);
+      setPausedUi(paused, mode, extras);
       hasLastSession = false;
       updateLastSessionBanner();
-      if (recordTip) recordTip.classList.remove("hidden");
+      if (recordTip) {
+        if (extras.tip) recordTip.textContent = extras.tip;
+        else if (!extras.awaitingTab) {
+          recordTip.textContent =
+            "Recording continues across page closes until you click Stop. Interact with the page to capture traffic.";
+        }
+        recordTip.classList.remove("hidden");
+      }
       startStatsPolling();
     } else {
       pauseBtn.classList.remove("is-paused");

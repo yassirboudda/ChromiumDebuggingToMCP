@@ -21,12 +21,13 @@ A Chrome extension + MCP server that captures browser activity (network requests
 
 ## Features
 
-### Chrome Extension (v1.4.0)
+### Chrome Extension (v1.5.0)
 - **Three recording modes** per tab:
   - **Logs** — console, errors, performance, sources
   - **Network** — HTTP traffic only (HAR-ready)
   - **Both** — logs + network
 - **Pause / Resume / Stop** while attached (pause keeps debugger attached)
+- **Continues across page closes** until you click Stop (follows replacement tabs / opener windows)
 - **Skip analytics & tracking** (default on): drops GA, ads, Hotjar, Facebook pixel, DoubleClick, etc. so exports stay useful for agents/CLIs
 - **Export** capture as **HAR**, **Markdown (.md)**, or **Text (.txt)** (works offline / after stop; only the last session is kept)
 - **Optional outputs** (⚙): off by default
