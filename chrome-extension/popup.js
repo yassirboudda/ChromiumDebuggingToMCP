@@ -22,9 +22,9 @@ function downloadBlob(filename, mime, content) {
 }
 
 function modeLabel(mode) {
-  if (mode === "logs") return "Logs";
-  if (mode === "network") return "Network";
-  if (mode === "both") return "Logs + Network";
+  if (mode === "logs") return "Logs + actions";
+  if (mode === "network") return "Network + actions";
+  if (mode === "both") return "Logs + Network + actions";
   return mode || "";
 }
 
@@ -371,6 +371,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   function applyStats(stats) {
     if (!stats) return;
     document.getElementById("stat-logs").textContent = stats.logs ?? 0;
+    const actionsEl = document.getElementById("stat-actions");
+    if (actionsEl) actionsEl.textContent = stats.actions ?? 0;
     document.getElementById("stat-errors").textContent = stats.errors ?? 0;
     document.getElementById("stat-network").textContent = stats.network ?? 0;
     document.getElementById("stat-console").textContent = stats.console ?? 0;
@@ -463,6 +465,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (!hasLastSession) {
         statsEl.classList.add("hidden");
         document.getElementById("stat-logs").textContent = "0";
+        const actionsEl = document.getElementById("stat-actions");
+        if (actionsEl) actionsEl.textContent = "0";
         document.getElementById("stat-errors").textContent = "0";
         document.getElementById("stat-network").textContent = "0";
         document.getElementById("stat-console").textContent = "0";

@@ -2,6 +2,7 @@
  * DevTools MCP Logger - Background Service Worker
  *
  * Modes: logs | network | both
+ * Always also records page actions (clicks/inputs/nav) like TeachAnAgent.
  * Pause keeps debugger attached but skips new events.
  * HAR is built from Network CDP events (pending + finished).
  */
@@ -32,8 +33,9 @@ const DEFAULT_SETTINGS = {
 const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
+const MAX_ACTIONS = 4000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.5.1";
+const EXTENSION_VERSION = "1.6.0";
 const LAST_SESSION_KEY = "lastSession";
 const ACTIVE_SESSIONS_KEY = "activeRecordings";
 const LIVE_STATS_KEY = "liveStats";
@@ -468,6 +470,7 @@ function createEmptySession(mode, extras = {}) {
     paused: false,
     eventBuffer: [],
     journal: [],
+    actions: [],
     flushTimer: null,
     harPending: new Map(),
     harEntries: [],
@@ -479,6 +482,109 @@ function createEmptySession(mode, extras = {}) {
     pageTitle: "",
     ...extras,
   };
+}
+
+function getActions(tabId) {
+  const session = activeSessions.get(tabId);
+  if (session?.actions) return session.actions;
+  if (followState?.actions) return followState.actions;
+  return lastSession?.actions || [];
+}
+
+function trimActions(list) {
+  if (!Array.isArray(list)) return [];
+  if (list.length > MAX_ACTIONS) return list.slice(-Math.floor(MAX_ACTIONS * 0.8));
+  return list;
+}
+
+function resolveActionSession(tabId) {
+  if (tabId != null && activeSessions.has(tabId)) {
+    return { tabId, session: activeSessions.get(tabId) };
+  }
+  if (activeSessions.size > 0) {
+    const [id, session] = [...activeSessions.entries()][0];
+    return { tabId: id, session };
+  }
+  if (followState) {
+    if (!followState.actions) followState.actions = [];
+    if (!followState.journal) followState.journal = [];
+    return { tabId: followState.lastTabId, session: followState };
+  }
+  return null;
+}
+
+function recordUserAction(tabId, actionEvent) {
+  const resolved = resolveActionSession(tabId);
+  if (!resolved?.session || resolved.session.paused) return;
+  const { session } = resolved;
+  if (!session.actions) session.actions = [];
+
+  const stamped = {
+    timestamp: actionEvent?.ts || actionEvent?.timestamp || new Date().toISOString(),
+    ...actionEvent,
+  };
+  delete stamped.ts;
+
+  session.actions.push(stamped);
+  session.actions = trimActions(session.actions);
+
+  const journalEvent = {
+    timestamp: stamped.timestamp,
+    type: stamped.type || "action",
+    category: "action",
+    data: stamped,
+  };
+  if (!session.journal) session.journal = [];
+  session.journal.push(journalEvent);
+  if (session.journal.length > 5000) {
+    session.journal = session.journal.slice(-4000);
+  }
+  if (session.eventBuffer) {
+    session.eventBuffer.push(journalEvent);
+  }
+
+  if (followState && session !== followState) {
+    followState.actions = session.actions;
+    followState.journal = session.journal;
+  }
+
+  schedulePersistActive();
+  if (resolved.tabId != null) schedulePublishStats(resolved.tabId);
+}
+
+async function injectActionRecorder(tabId) {
+  if (tabId == null) return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const url = tab?.url || "";
+    if (!/^https?:/i.test(url)) return false;
+  } catch {
+    return false;
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content-recorder.js"],
+    });
+    const paused = !!(activeSessions.get(tabId)?.paused ?? followState?.paused);
+    chrome.tabs
+      .sendMessage(tabId, {
+        type: "devtools-mcp-state",
+        state: paused ? "paused" : "recording",
+        paused,
+      })
+      .catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function broadcastActionRecorderState(state, paused = false) {
+  const msg = { type: "devtools-mcp-state", state, paused: !!paused };
+  for (const id of activeSessions.keys()) {
+    chrome.tabs.sendMessage(id, msg).catch(() => {});
+  }
 }
 
 let persistTimer = null;
@@ -513,6 +619,7 @@ function publishLiveStats(tabId) {
     harCount,
     networkCount: getNetworkStat(tabId),
     logs: journal.length,
+    actions: (session.actions || []).length,
     errors: journal.filter((e) => e.category === "error").length,
     console: journal.filter((e) => e.category === "console").length,
     ts: Date.now(),
@@ -555,6 +662,7 @@ async function persistActiveSessions() {
       pageTitle: s.pageTitle,
       pageCookies: s.pageCookies || [],
       journal: compactJournalForStorage(s.journal || []).slice(-1500),
+      actions: (s.actions || []).slice(-1500),
       harEntries: [...finished, ...pending].slice(-MAX_HAR_ENTRIES),
       networkIds: [...(s.networkRequestIds || [])].slice(-MAX_HAR_ENTRIES),
     };
@@ -606,6 +714,9 @@ async function hydrateRestoredSession(tabId) {
     session.pageTitle = saved.pageTitle || session.pageTitle;
     if ((!session.journal || session.journal.length === 0) && saved.journal) {
       session.journal = saved.journal;
+    }
+    if ((!session.actions || session.actions.length === 0) && saved.actions) {
+      session.actions = saved.actions;
     }
     if ((!session.harEntries || session.harEntries.length === 0) && saved.harEntries) {
       session.harEntries = saved.harEntries;
@@ -1084,10 +1195,16 @@ async function saveLastSession(capture) {
 function snapshotCapture(tabId) {
   const session = activeSessions.get(tabId);
   const har = buildHar(tabId);
+  const actions = session
+    ? [...(session.actions || [])]
+    : followState?.actions
+      ? [...followState.actions]
+      : lastSession?.actions || [];
   const capture = {
     tabId,
     har,
     journal: session ? [...(session.journal || [])] : lastSession?.journal || [],
+    actions,
     mode: session?.mode || lastSession?.mode || "both",
     pageUrl: session?.pageUrl || lastSession?.pageUrl || "",
     pageTitle: session?.pageTitle || lastSession?.pageTitle || "",
@@ -1095,6 +1212,7 @@ function snapshotCapture(tabId) {
     stats: session
       ? {
           logs: (session.journal || []).length,
+          actions: actions.length,
           errors: (session.journal || []).filter((e) => e.category === "error").length,
           network: getNetworkStat(tabId),
           console: (session.journal || []).filter((e) => e.category === "console").length,
@@ -1518,6 +1636,7 @@ function publishFollowAwaitingStats() {
             ? followState.networkRequestIds.size
             : new Set(followState.networkRequestIds || []).size,
         logs: journal.length,
+        actions: (followState.actions || []).length,
         errors: journal.filter((e) => e.category === "error").length,
         console: journal.filter((e) => e.category === "console").length,
         tip: "Page closed — still recording. New/popup tabs are attached automatically until Stop.",
@@ -1596,6 +1715,7 @@ async function parkSessionForFollow(tabId, reason = "tab_closed") {
     paused: !!session.paused,
     startedAt: session.startedAt || followState?.startedAt || new Date().toISOString(),
     journal,
+    actions: session.actions || followState?.actions || [],
     harEntries: session.harEntries || [],
     networkRequestIds: sharedNetworkIds,
     pageCookies: session.pageCookies || [],
@@ -1613,6 +1733,7 @@ async function parkSessionForFollow(tabId, reason = "tab_closed") {
   // Keep other tabs sharing the same capture arrays
   for (const other of activeSessions.values()) {
     other.journal = followState.journal;
+    other.actions = followState.actions;
     other.harEntries = followState.harEntries;
     other.eventBuffer = followState.eventBuffer;
     other.pageCookies = followState.pageCookies;
@@ -1654,6 +1775,7 @@ function getLiveCaptureSeed() {
         paused: !!followState.paused,
         startedAt: followState.startedAt,
         journal: followState.journal || [],
+        actions: followState.actions || [],
         harEntries: followState.harEntries || [],
         networkRequestIds:
           followState.networkRequestIds instanceof Set
@@ -1754,6 +1876,7 @@ async function attachAdditionalTab(tabId, { force = false } = {}) {
   }
 
   const shared = seed.session;
+  if (!shared.actions) shared.actions = [];
   const session = createEmptySession(shared.mode || followState?.mode || "both", {
     paused: !!shared.paused,
     startedAt: shared.startedAt || new Date().toISOString(),
@@ -1761,6 +1884,7 @@ async function attachAdditionalTab(tabId, { force = false } = {}) {
     pageTitle: tab.title || "",
     // Share arrays/sets by reference so all tabs feed one export
     journal: shared.journal,
+    actions: shared.actions,
     harEntries: shared.harEntries,
     networkRequestIds: shared.networkRequestIds instanceof Set
       ? shared.networkRequestIds
@@ -1778,6 +1902,7 @@ async function attachAdditionalTab(tabId, { force = false } = {}) {
       paused: !!session.paused,
       startedAt: session.startedAt,
       journal: session.journal,
+      actions: session.actions,
       harEntries: session.harEntries,
       networkRequestIds: session.networkRequestIds,
       pageCookies: session.pageCookies,
@@ -1797,6 +1922,7 @@ async function attachAdditionalTab(tabId, { force = false } = {}) {
     followState.pageUrl = session.pageUrl || followState.pageUrl;
     followState.pageTitle = session.pageTitle || followState.pageTitle;
     followState.journal = session.journal;
+    followState.actions = session.actions;
     followState.harEntries = session.harEntries;
     followState.eventBuffer = session.eventBuffer;
     followState.pageCookies = session.pageCookies;
@@ -1808,6 +1934,7 @@ async function attachAdditionalTab(tabId, { force = false } = {}) {
 
   await enableDomains(tabId, session.mode);
   await refreshPageCookies(tabId);
+  await injectActionRecorder(tabId);
   await persistActiveSessions();
   await persistFollowState();
   publishLiveStats(tabId);
@@ -1873,6 +2000,7 @@ async function finalizeFollowStop() {
     pageUrl: followState.pageUrl,
     pageTitle: followState.pageTitle,
     journal: [...(followState.journal || [])],
+    actions: [...(followState.actions || [])],
     harEntries: [...(followState.harEntries || [])],
     pageCookies: [...(followState.pageCookies || [])],
     eventBuffer: [...(followState.eventBuffer || [])],
@@ -1886,6 +2014,7 @@ async function finalizeFollowStop() {
   activeSessions.set(fakeTabId, session);
   const capture = snapshotCapture(fakeTabId);
   activeSessions.delete(fakeTabId);
+  broadcastActionRecorderState("idle", false);
   clearFollowState();
   if (attachSweepTimer) {
     clearInterval(attachSweepTimer);
@@ -1901,6 +2030,7 @@ async function finalizeFollowStop() {
         harCount: capture.har?.log?.entries?.length || 0,
         networkCount: capture.stats?.network || 0,
         logs: capture.stats?.logs || 0,
+        actions: capture.stats?.actions || 0,
         errors: capture.stats?.errors || 0,
         console: capture.stats?.console || 0,
         ts: Date.now(),
@@ -2009,6 +2139,7 @@ async function attachToTab(tabId, mode = "both") {
     paused: false,
     startedAt: session.startedAt,
     journal: session.journal,
+    actions: session.actions,
     harEntries: session.harEntries,
     networkRequestIds: session.networkRequestIds,
     pageCookies: session.pageCookies,
@@ -2026,9 +2157,11 @@ async function attachToTab(tabId, mode = "both") {
   const modeLabel =
     mode === "logs" ? "logs" : mode === "network" ? "network traffic" : "logs + network";
   recordEvent(tabId, "console", "info", {
-    text: `DevTools MCP Logger activated — recording ${modeLabel} on all pages in this window until you click Stop.`,
+    text: `DevTools MCP Logger activated — recording ${modeLabel} + page actions on all pages in this window until you click Stop.`,
     level: "info",
   });
+
+  await injectActionRecorder(tabId);
 
   // Attach other already-open http(s) tabs in the same window (SERP + apply flows)
   attachOpenTabsInWindow(windowId).catch(() => {});
@@ -2088,6 +2221,7 @@ async function detachFromTab(tabId) {
     clearInterval(attachSweepTimer);
     attachSweepTimer = null;
   }
+  broadcastActionRecorderState("idle", false);
   clearFollowState();
 
   await sendToMcpServer(`/session/${primaryId}`, "DELETE");
@@ -2114,6 +2248,7 @@ async function detachFromTab(tabId) {
         harCount: capture.har?.log?.entries?.length || 0,
         networkCount: capture.stats?.network || 0,
         logs: capture.stats?.logs || 0,
+        actions: capture.stats?.actions || 0,
         errors: capture.stats?.errors || 0,
         console: capture.stats?.console || 0,
         ts: Date.now(),
@@ -2136,6 +2271,7 @@ function setPaused(tabId, paused) {
       followState.paused = !!paused;
       persistFollowState();
       publishFollowAwaitingStats();
+      broadcastActionRecorderState(paused ? "paused" : "recording", !!paused);
       return { success: true, paused: followState.paused, mode: followState.mode, active: true, following: true };
     }
     return { success: false, error: "Not recording", paused: false };
@@ -2162,6 +2298,7 @@ function setPaused(tabId, paused) {
   }
 
   if (followState) followState.paused = session.paused;
+  broadcastActionRecorderState(session.paused ? "paused" : "recording", session.paused);
   updateBadge(tabId, session);
   schedulePersistActive();
   return { success: true, paused: session.paused, mode: session.mode, active: true };
@@ -2169,6 +2306,7 @@ function setPaused(tabId, paused) {
 
 function buildExportText(tabId, format) {
   const journal = getJournal(tabId);
+  const actions = getActions(tabId);
   const har = buildHar(tabId);
   const session = activeSessions.get(tabId);
   const meta = session || lastSession || {};
@@ -2176,6 +2314,24 @@ function buildExportText(tabId, format) {
   const pageTitle = meta.pageTitle || har.log.pages?.[0]?.title || "";
   const pageCookies = session?.pageCookies || har.log._pageCookies || lastSession?.har?.log?._pageCookies || [];
   const stamp = new Date().toISOString();
+
+  if (format === "actions" || format === "json") {
+    const payload = {
+      exportedAt: stamp,
+      version: EXTENSION_VERSION,
+      pageUrl,
+      pageTitle,
+      mode: meta.mode || "both",
+      eventCount: actions.length,
+      events: actions,
+    };
+    return {
+      filename: `devtools-mcp-actions-${stamp.replace(/[:.]/g, "-")}.json`,
+      mime: "application/json",
+      content: JSON.stringify(payload, null, 2),
+      entryCount: actions.length,
+    };
+  }
 
   if (format === "har") {
     const clean = JSON.parse(JSON.stringify(har));
@@ -2190,6 +2346,7 @@ function buildExportText(tabId, format) {
       }
     }
     if (!clean.log._pageCookies) clean.log._pageCookies = pageCookies;
+    clean.log._userActions = actions;
     return {
       filename: `devtools-mcp-${stamp.replace(/[:.]/g, "-")}.har`,
       mime: "application/json",
@@ -2205,6 +2362,18 @@ function buildExportText(tabId, format) {
       .map((c) => `  - ${c.name}=${c.value}${c.domain ? ` (domain=${c.domain})` : ""}`)
       .join("\n") || "  (none)";
 
+  const summarizeAction = (a) => {
+    const metaSel = a.meta?.selector || a.meta_el?.selector || "";
+    const text = a.meta?.text || a.meta_el?.text || "";
+    if (a.type === "click") return `click (${a.x},${a.y}) ${metaSel || text || a.url || ""}`;
+    if (a.type === "input") return `input ${a.inputEvent || ""} value=${a.value ?? ""} ${metaSel}`;
+    if (a.type === "navigation") return `navigation ${a.kind || ""} ${a.url || ""}`;
+    if (a.type === "keydown") return `keydown ${a.key || a.code || ""}`;
+    if (a.type === "scroll") return `scroll ${a.scrollX},${a.scrollY}`;
+    if (a.type === "form_submit") return `form_submit ${a.method || ""} ${a.action || metaSel}`;
+    return `${a.type || "action"} ${a.url || ""}`;
+  };
+
   const lines = [];
   if (format === "md") {
     lines.push(`# DevTools MCP Logger export`);
@@ -2213,6 +2382,7 @@ function buildExportText(tabId, format) {
     lines.push(`- **Page:** ${pageTitle}`);
     lines.push(`- **URL:** ${pageUrl}`);
     lines.push(`- **HAR entries:** ${har.log.entries.length}`);
+    lines.push(`- **User actions:** ${actions.length}`);
     lines.push(`- **Journal events:** ${journal.length}`);
     lines.push("");
     lines.push(`## Page cookies (${pageCookies.length})`);
@@ -2220,6 +2390,12 @@ function buildExportText(tabId, format) {
     lines.push("```");
     lines.push(fmtCookies(pageCookies).replace(/^ {2}/gm, "") || "(none)");
     lines.push("```");
+    lines.push("");
+    lines.push(`## User actions (${actions.length})`);
+    lines.push("");
+    for (const a of actions) {
+      lines.push(`- **[${a.timestamp || ""}]** \`${a.type || "action"}\` — ${summarizeAction(a)}`);
+    }
     lines.push("");
     if (har.log.entries.length) {
       lines.push(`## Network requests (${har.log.entries.length})`);
@@ -2265,10 +2441,16 @@ function buildExportText(tabId, format) {
     lines.push(`Page: ${pageTitle}`);
     lines.push(`URL: ${pageUrl}`);
     lines.push(`HAR entries: ${har.log.entries.length}`);
+    lines.push(`User actions: ${actions.length}`);
     lines.push(`Journal events: ${journal.length}`);
     lines.push("");
     lines.push("=== PAGE COOKIES ===");
     lines.push(fmtCookies(pageCookies).replace(/^ {2}/gm, "") || "(none)");
+    lines.push("");
+    lines.push("=== USER ACTIONS ===");
+    for (const a of actions) {
+      lines.push(`[${a.timestamp || ""}] ${a.type || "action"}: ${summarizeAction(a)}`);
+    }
     lines.push("");
     lines.push("=== NETWORK ===");
     har.log.entries.forEach((e, i) => {
@@ -2297,7 +2479,7 @@ function buildExportText(tabId, format) {
     filename: `devtools-mcp-${stamp.replace(/[:.]/g, "-")}.${ext}`,
     mime: format === "md" ? "text/markdown" : "text/plain",
     content: lines.join("\n"),
-    entryCount: Math.max(journal.length, har.log.entries.length),
+    entryCount: Math.max(journal.length, har.log.entries.length, actions.length),
   };
 }
 
@@ -2307,6 +2489,12 @@ async function prepareExport(tabId, format) {
     return {
       success: false,
       error: "No network requests recorded. Use Network or Both, then browse before exporting HAR.",
+    };
+  }
+  if ((format === "actions" || format === "json") && result.entryCount === 0) {
+    return {
+      success: false,
+      error: "No page actions recorded. Activate recording, then click/type on the page.",
     };
   }
   if ((format === "md" || format === "txt") && result.entryCount === 0) {
@@ -2333,6 +2521,18 @@ async function prepareExport(tabId, format) {
 
 function summarizeForExport(entry) {
   const d = entry.data || {};
+  if (entry.category === "action") {
+    if (entry.type === "click") {
+      return `click ${d.meta?.selector || d.meta?.text || d.url || ""}`.trim();
+    }
+    if (entry.type === "input") return `input ${d.value ?? ""} ${d.meta?.selector || ""}`.trim();
+    if (entry.type === "navigation") return `${d.kind || "nav"} ${d.url || ""}`.trim();
+    try {
+      return JSON.stringify(d).slice(0, 200);
+    } catch {
+      return entry.type || "action";
+    }
+  }
   if (entry.category === "network") {
     if (entry.type === "request") return `${d.method || "GET"} ${d.url || ""}`;
     if (entry.type === "response") return `${d.status} ${d.url || ""}`;
@@ -2415,6 +2615,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
   if (!activeSessions.has(tabId)) return;
   const session = activeSessions.get(tabId);
+  if (changeInfo.status === "complete") {
+    injectActionRecorder(tabId).catch(() => {});
+  }
   if (changeInfo.url) {
     session.pageUrl = changeInfo.url;
     if (followState) followState.pageUrl = changeInfo.url;
@@ -2459,6 +2662,25 @@ chrome.storage.session.get(FOLLOW_STATE_KEY).then((stored) => {
 restoreActiveSessionsFromDebugger().catch(() => {});
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "devtools-mcp-action") {
+    const tabId = sender?.tab?.id;
+    recordUserAction(tabId, msg.event || {});
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg?.type === "devtools-mcp-get-state") {
+    const active = activeSessions.size > 0 || !!followState;
+    const paused = !!(
+      (sender?.tab?.id != null && activeSessions.get(sender.tab.id)?.paused) ||
+      followState?.paused
+    );
+    sendResponse({
+      state: !active ? "idle" : paused ? "paused" : "recording",
+      paused,
+      version: EXTENSION_VERSION,
+    });
+    return false;
+  }
   if (msg.action === "activate") {
     attachToTab(msg.tabId, msg.mode || "both").then(sendResponse);
     return true;
@@ -2514,11 +2736,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         tip: followState?.awaitingTab && !session
           ? "No live tab attached — waiting to reattach. New pages are captured automatically until Stop."
           : session
-            ? `Recording ${activeSessions.size} tab(s). New pages (Smart Apply, popups) are included until Stop.`
+            ? `Recording ${activeSessions.size} tab(s) (logs/network/actions). New pages join until Stop.`
             : null,
         stats: session || followState
           ? {
               logs: journal.length,
+              actions: getActions(msg.tabId).length,
               errors: journal.filter((e) => e.category === "error").length,
               network: getNetworkStat(msg.tabId),
               console: journal.filter((e) => e.category === "console").length,
@@ -2526,6 +2749,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             }
           : lastSession?.stats || {
               logs: journal.length,
+              actions: getActions(msg.tabId).length,
               errors: journal.filter((e) => e.category === "error").length,
               network: getNetworkStat(msg.tabId),
               console: journal.filter((e) => e.category === "console").length,
@@ -2550,6 +2774,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         hasLastSession: !!lastSession && !session,
         stats: {
           logs: journal.length,
+          actions: getActions(msg.tabId).length,
           errors: journal.filter((e) => e.category === "error").length,
           network: getNetworkStat(msg.tabId),
           console: journal.filter((e) => e.category === "console").length,
@@ -2599,6 +2824,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       session.harPending.clear();
       session.networkRequestIds.clear();
       session.journal = [];
+      session.actions = [];
     }
     lastSession = null;
     clearStoredSessions().then(() => sendResponse({ success: true }));

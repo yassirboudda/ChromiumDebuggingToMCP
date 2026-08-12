@@ -21,6 +21,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const exportHarBtn = document.getElementById("export-har-btn");
   const exportMdBtn = document.getElementById("export-md-btn");
   const exportTxtBtn = document.getElementById("export-txt-btn");
+  const exportActionsBtn = document.getElementById("export-actions-btn");
   const clearBtn = document.getElementById("clear-btn");
   const statusText = document.getElementById("status-text");
   const entryCount = document.getElementById("entry-count");
@@ -82,6 +83,9 @@ document.addEventListener("DOMContentLoaded", () => {
   exportHarBtn.addEventListener("click", () => downloadExport("har"));
   exportMdBtn.addEventListener("click", () => downloadExport("md"));
   exportTxtBtn.addEventListener("click", () => downloadExport("txt"));
+  if (exportActionsBtn) {
+    exportActionsBtn.addEventListener("click", () => downloadExport("actions"));
+  }
 
   // Clear
   clearBtn.addEventListener("click", () => {
@@ -213,6 +217,18 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!d) return "";
 
     switch (entry.category) {
+      case "action": {
+        const meta = d.meta || d.meta_el || {};
+        if (entry.type === "click") {
+          return `click (${d.x ?? "?"},${d.y ?? "?"}) ${meta.selector || meta.text || d.url || ""}`;
+        }
+        if (entry.type === "input") return `input ${d.value ?? ""} ${meta.selector || ""}`;
+        if (entry.type === "navigation") return `${d.kind || "nav"} ${d.url || ""}`;
+        if (entry.type === "keydown") return `key ${d.key || d.code || ""}`;
+        if (entry.type === "scroll") return `scroll ${d.scrollX},${d.scrollY}`;
+        if (entry.type === "form_submit") return `submit ${d.method || ""} ${d.action || meta.selector || ""}`;
+        return JSON.stringify(d).slice(0, 200);
+      }
       case "error":
         return d.text || d.description || d.errorText || JSON.stringify(d);
       case "network": {

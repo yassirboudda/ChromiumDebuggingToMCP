@@ -1,19 +1,18 @@
 {
   "manifest_version": 3,
   "name": "DevTools MCP Logger",
-  "description": "Record logs/network on all pages until Stop (multi-tab). Export HAR/Markdown/text. Optional MCP, Hermes, OpenClaw bridges.",
-  "version": "1.5.1",
+  "description": "Record logs, network, and page actions (clicks/inputs) until Stop. Export HAR/Markdown/JSON. Optional MCP bridges.",
+  "version": "1.6.0",
   "permissions": [
     "debugger",
     "activeTab",
     "tabs",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "http://localhost/*"
-  ],
-  "optional_host_permissions": [
+    "http://localhost/*",
     "http://*/*",
     "https://*/*"
   ],

@@ -32,7 +32,7 @@
 
     <div id="record-tip" class="info-banner tip-banner hidden">
       <span>Records all pages/tabs until you click Stop</span>
-      <small>New tabs (Smart Apply, popups) are attached automatically into one capture.</small>
+      <small>Also records clicks, inputs &amp; navigation (TeachAnAgent-style). New tabs join one capture.</small>
     </div>
 
     <div id="last-session-banner" class="info-banner hidden">
@@ -156,7 +156,7 @@
       </button>
       <button id="btn-both" class="btn btn-mode btn-mode-primary" data-mode="both" disabled>
         <span class="mode-title">Both</span>
-        <span class="mode-sub">Logs + network</span>
+        <span class="mode-sub">Logs + network + actions</span>
       </button>
     </div>
 
@@ -181,6 +181,7 @@
           <button data-format="har">HAR (.har)</button>
           <button data-format="md">Markdown (.md)</button>
           <button data-format="txt">Text (.txt)</button>
+          <button data-format="actions">Actions JSON (.json)</button>
         </div>
       </div>
       <span id="har-count" class="har-count">0 requests</span>
@@ -190,6 +191,10 @@
       <div class="stat">
         <span class="stat-label">Logs</span>
         <span id="stat-logs" class="stat-value">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Actions</span>
+        <span id="stat-actions" class="stat-value">0</span>
       </div>
       <div class="stat">
         <span class="stat-label">Errors</span>
@@ -206,7 +211,7 @@
     </div>
 
     <div class="footer">
-      <small>v1.5.1 · Multi-tab capture until Stop · MCP/Hermes/OpenClaw optional</small>
+      <small>v1.6.0 · Actions + multi-tab until Stop · MCP/Hermes/OpenClaw optional</small>
     </div>
   </div>
 

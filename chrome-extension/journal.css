@@ -178,6 +178,10 @@ body {
   background: #1e1e2e;
 }
 
+.log-entry.action {
+  border-left: 3px solid #fab387;
+}
+
 .log-entry.error {
   background: rgba(243, 139, 168, 0.08);
   border-left: 3px solid #f38ba8;
@@ -222,6 +226,11 @@ body {
   min-width: 55px;
   text-align: center;
   flex-shrink: 0;
+}
+
+.log-category.action {
+  background: rgba(250, 179, 135, 0.2);
+  color: #fab387;
 }
 
 .log-category.error {
