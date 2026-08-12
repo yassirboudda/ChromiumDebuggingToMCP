@@ -17,17 +17,17 @@ A Chrome extension + MCP server that captures browser activity (network requests
 2. **Events are sent** via HTTP to a local MCP server running on port 9223
 3. **MCP Server** stores everything in memory and exposes it as MCP tools/resources
 4. **GitHub Copilot** (or any MCP client) can query the captured data to understand page behavior and debug issues
-5. **Auto-cleanup**: When you close the monitored page, all session data is automatically cleared
+5. **Manual stop**: Recording continues across page closes and new tabs until you click Stop (session data is cleared on stop / export lifecycle as configured)
 
 ## Features
 
-### Chrome Extension (v1.5.0)
+### Chrome Extension (v1.5.1)
 - **Three recording modes** per tab:
   - **Logs** — console, errors, performance, sources
   - **Network** — HTTP traffic only (HAR-ready)
   - **Both** — logs + network
 - **Pause / Resume / Stop** while attached (pause keeps debugger attached)
-- **Continues across page closes** until you click Stop (follows replacement tabs / opener windows)
+- **Multi-tab capture until Stop** — new pages, Smart Apply tabs, and popups join the same recording while the original page stays open; also continues after a page closes
 - **Skip analytics & tracking** (default on): drops GA, ads, Hotjar, Facebook pixel, DoubleClick, etc. so exports stay useful for agents/CLIs
 - **Export** capture as **HAR**, **Markdown (.md)**, or **Text (.txt)** (works offline / after stop; only the last session is kept)
 - **Optional outputs** (⚙): off by default

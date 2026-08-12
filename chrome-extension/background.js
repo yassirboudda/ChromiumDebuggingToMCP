@@ -33,13 +33,13 @@ const FLUSH_INTERVAL_MS = 1000;
 const MAX_BATCH_SIZE = 50;
 const MAX_HAR_ENTRIES = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
-const EXTENSION_VERSION = "1.5.0";
+const EXTENSION_VERSION = "1.5.1";
 const LAST_SESSION_KEY = "lastSession";
 const ACTIVE_SESSIONS_KEY = "activeRecordings";
 const LIVE_STATS_KEY = "liveStats";
 const FOLLOW_STATE_KEY = "followRecording";
-/** How long to wait for a replacement page after the recorded tab closes */
-const FOLLOW_GRACE_MS = 120_000;
+/** How long to keep waiting for pages after the last attached tab closes */
+const FOLLOW_GRACE_MS = 300_000;
 
 /** @type {Map<number, object>} */
 const activeSessions = new Map();
@@ -923,7 +923,7 @@ async function maybeFetchBody(tabId, requestId, entry) {
 }
 
 function buildHar(tabId) {
-  const session = activeSessions.get(tabId);
+  const session = activeSessions.get(tabId) || [...activeSessions.values()][0];
   if (!session) {
     if (followState?.harEntries) {
       return {
@@ -956,10 +956,13 @@ function buildHar(tabId) {
     );
   }
 
-  // Include unfinished requests so Export HAR never shows 0 while Network > 0
-  const pending = [...session.harPending.values()]
-    .filter((e) => e.request.url && !e._finished)
-    .map((e) => toHarEntry(e));
+  // Include unfinished requests from ALL attached tabs
+  const pending = [];
+  for (const s of activeSessions.values()) {
+    for (const e of s.harPending.values()) {
+      if (e.request?.url && !e._finished) pending.push(toHarEntry(e));
+    }
+  }
 
   const entries = [...session.harEntries, ...pending];
   const pageUrl = session.pageUrl || "";
@@ -983,6 +986,7 @@ function buildHar(tabId) {
       ],
       entries,
       _pageCookies: session.pageCookies || [],
+      _attachedTabs: [...activeSessions.keys()],
     },
   };
 }
@@ -1008,7 +1012,9 @@ function getNetworkStat(tabId) {
     return new Set([...session.networkRequestIds, ...pending]).size;
   }
   if (followState) {
-    return new Set(followState.networkRequestIds || []).size || (followState.harEntries || []).length;
+    const ids = followState.networkRequestIds;
+    const n = ids instanceof Set ? ids.size : new Set(ids || []).size;
+    return n || (followState.harEntries || []).length;
   }
   return lastSession?.har?.log?.entries?.length || 0;
 }
@@ -1475,10 +1481,12 @@ function clearFollowState() {
 
 function serializeFollowState() {
   if (!followState) return null;
+  const ids = followState.networkRequestIds;
   return {
     ...followState,
     pendingTabIds: [...(followState.pendingTabIds || [])],
-    networkRequestIds: [...(followState.networkRequestIds || [])],
+    // Persist as array; live state may hold a shared Set
+    networkRequestIds: ids instanceof Set ? [...ids] : [...(ids || [])],
   };
 }
 
@@ -1505,11 +1513,14 @@ function publishFollowAwaitingStats() {
         paused: !!followState.paused,
         mode: followState.mode,
         harCount: (followState.harEntries || []).length,
-        networkCount: new Set(followState.networkRequestIds || []).size,
+        networkCount:
+          followState.networkRequestIds instanceof Set
+            ? followState.networkRequestIds.size
+            : new Set(followState.networkRequestIds || []).size,
         logs: journal.length,
         errors: journal.filter((e) => e.category === "error").length,
         console: journal.filter((e) => e.category === "console").length,
-        tip: "Page closed — waiting for the next page to continue recording…",
+        tip: "Page closed — still recording. New/popup tabs are attached automatically until Stop.",
         ts: Date.now(),
       },
     })
@@ -1528,8 +1539,9 @@ function startFollowGraceTimer() {
 }
 
 /**
- * Park an in-progress session after the tab/target disappears.
- * Recording continues when a replacement page opens (until Stop).
+ * Park one tab after it closes/detaches.
+ * If other tabs are still attached, keep recording on them.
+ * Only enter awaitingTab when no debugger tabs remain.
  */
 async function parkSessionForFollow(tabId, reason = "tab_closed") {
   const session = activeSessions.get(tabId);
@@ -1550,7 +1562,6 @@ async function parkSessionForFollow(tabId, reason = "tab_closed") {
     // tab already gone
   }
 
-  // Finalize any pending HAR entries without bodies
   for (const requestId of [...session.harPending.keys()]) {
     try {
       finalizeHarEntry(session, requestId);
@@ -1559,50 +1570,159 @@ async function parkSessionForFollow(tabId, reason = "tab_closed") {
     }
   }
 
-  followState = {
-    mode: session.mode || "both",
-    paused: !!session.paused,
-    startedAt: session.startedAt || new Date().toISOString(),
-    journal: [...(session.journal || [])],
-    harEntries: [...(session.harEntries || [])],
-    networkRequestIds: [...(session.networkRequestIds || [])],
-    pageCookies: [...(session.pageCookies || [])],
-    pageUrl: session.pageUrl || "",
-    pageTitle: session.pageTitle || "",
-    eventBuffer: [...(session.eventBuffer || [])],
-    windowId,
-    lastTabId: tabId,
-    pendingTabIds: [...(followState?.pendingTabIds || [])],
-    awaitingTab: true,
-    reason,
-  };
-
-  followState.journal.push({
+  // Prefer shared arrays already on the session (multi-tab mode)
+  const journal = session.journal || [];
+  journal.push({
     timestamp: new Date().toISOString(),
     type: "info",
     category: "console",
     data: {
-      text: `Page closed (${reason}) — recording continues on the next page until you click Stop.`,
+      text: `Tab closed/detached (${reason}) on ${session.pageUrl || "unknown"} — recording keeps going on other pages until Stop.`,
       level: "info",
     },
   });
 
   activeSessions.delete(tabId);
   updateBadge(tabId, null);
+
+  const stillAttached = activeSessions.size > 0;
+  const sharedNetworkIds =
+    session.networkRequestIds instanceof Set
+      ? session.networkRequestIds
+      : new Set(session.networkRequestIds || []);
+
+  followState = {
+    mode: session.mode || followState?.mode || "both",
+    paused: !!session.paused,
+    startedAt: session.startedAt || followState?.startedAt || new Date().toISOString(),
+    journal,
+    harEntries: session.harEntries || [],
+    networkRequestIds: sharedNetworkIds,
+    pageCookies: session.pageCookies || [],
+    pageUrl: session.pageUrl || followState?.pageUrl || "",
+    pageTitle: session.pageTitle || followState?.pageTitle || "",
+    eventBuffer: session.eventBuffer || [],
+    windowId,
+    lastTabId: stillAttached ? [...activeSessions.keys()][0] : tabId,
+    pendingTabIds: [...(followState?.pendingTabIds || [])].filter((id) => id !== tabId),
+    awaitingTab: !stillAttached,
+    multiTab: true,
+    reason,
+  };
+
+  // Keep other tabs sharing the same capture arrays
+  for (const other of activeSessions.values()) {
+    other.journal = followState.journal;
+    other.harEntries = followState.harEntries;
+    other.eventBuffer = followState.eventBuffer;
+    other.pageCookies = followState.pageCookies;
+    other.networkRequestIds = sharedNetworkIds;
+    other.paused = followState.paused;
+    other.mode = followState.mode;
+    other.startedAt = followState.startedAt;
+  }
+
+  if (stillAttached) {
+    await persistActiveSessions();
+    await persistFollowState();
+    const [aliveId] = activeSessions.keys();
+    publishLiveStats(aliveId);
+    // Opportunistically attach any other open pages in the window
+    attachOpenTabsInWindow(windowId).catch(() => {});
+    return true;
+  }
+
   await clearActiveRecordingsStore();
   publishFollowAwaitingStats();
   await persistFollowState();
   startFollowGraceTimer();
+  // Keep trying to attach newly opened / freed tabs (e.g. after another extension releases debugger)
+  scheduleAttachSweep();
   return true;
 }
 
-async function continueRecordingOnTab(tabId, { force = false } = {}) {
-  if (!followState) return { success: false, error: "No follow session" };
-  if (activeSessions.has(tabId)) {
-    followState.awaitingTab = false;
-    await persistFollowState();
-    return { success: true, mode: activeSessions.get(tabId).mode, continued: true };
+function getLiveCaptureSeed() {
+  if (activeSessions.size > 0) {
+    const [tabId, session] = [...activeSessions.entries()][0];
+    return { tabId, session, from: "active" };
   }
+  if (followState) {
+    return {
+      tabId: followState.lastTabId,
+      session: {
+        mode: followState.mode || "both",
+        paused: !!followState.paused,
+        startedAt: followState.startedAt,
+        journal: followState.journal || [],
+        harEntries: followState.harEntries || [],
+        networkRequestIds:
+          followState.networkRequestIds instanceof Set
+            ? followState.networkRequestIds
+            : new Set(followState.networkRequestIds || []),
+        pageCookies: followState.pageCookies || [],
+        eventBuffer: followState.eventBuffer || [],
+        pageUrl: followState.pageUrl || "",
+        pageTitle: followState.pageTitle || "",
+        harPending: new Map(),
+        skippedNoise: new Set(),
+      },
+      from: "follow",
+    };
+  }
+  return null;
+}
+
+function isRecordingActive() {
+  return activeSessions.size > 0 || !!followState;
+}
+
+let attachSweepTimer = null;
+function scheduleAttachSweep() {
+  if (attachSweepTimer) return;
+  let tries = 0;
+  attachSweepTimer = setInterval(() => {
+    tries += 1;
+    if (!isRecordingActive() || tries > 60) {
+      clearInterval(attachSweepTimer);
+      attachSweepTimer = null;
+      return;
+    }
+    attachOpenTabsInWindow(followState?.windowId ?? null).catch(() => {});
+  }, 2000);
+}
+
+async function attachOpenTabsInWindow(windowId) {
+  if (!isRecordingActive()) return;
+  let tabs = [];
+  try {
+    tabs = windowId != null
+      ? await chrome.tabs.query({ windowId })
+      : await chrome.tabs.query({});
+  } catch {
+    return;
+  }
+  for (const tab of tabs) {
+    if (tab.id == null) continue;
+    if (activeSessions.has(tab.id)) continue;
+    if (!isRecordableUrl(tab.url || "")) continue;
+    await attachAdditionalTab(tab.id).catch(() => {});
+  }
+}
+
+/**
+ * Attach another tab into the SAME capture (shared journal/HAR).
+ * Used when sites open Smart Apply / popups while the original page stays open.
+ */
+async function attachAdditionalTab(tabId, { force = false } = {}) {
+  if (!isRecordingActive()) {
+    return { success: false, error: "Not recording" };
+  }
+  if (activeSessions.has(tabId)) {
+    return { success: true, mode: activeSessions.get(tabId).mode, already: true };
+  }
+
+  const seed = getLiveCaptureSeed();
+  if (!seed?.session) return { success: false, error: "No capture seed" };
 
   let tab;
   try {
@@ -1612,8 +1732,7 @@ async function continueRecordingOnTab(tabId, { force = false } = {}) {
   }
 
   if (!force && !isRecordableUrl(tab.url || "")) {
-    // Remember this tab and retry when it navigates to http(s)
-    if (!followState.pendingTabIds.includes(tabId)) {
+    if (followState && !followState.pendingTabIds.includes(tabId)) {
       followState.pendingTabIds.push(tabId);
       await persistFollowState();
     }
@@ -1623,32 +1742,68 @@ async function continueRecordingOnTab(tabId, { force = false } = {}) {
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
   } catch (err) {
+    // Another extension (e.g. AmiJobs CDP upload) may hold the debugger — retry via sweep
     if (!/already attached/i.test(err.message || "")) {
-      return { success: false, error: err.message };
+      if (followState && !followState.pendingTabIds.includes(tabId)) {
+        followState.pendingTabIds.push(tabId);
+        await persistFollowState();
+      }
+      scheduleAttachSweep();
+      return { success: false, error: err.message, busy: true };
     }
   }
 
-  const session = createEmptySession(followState.mode || "both", {
-    paused: !!followState.paused,
-    startedAt: followState.startedAt || new Date().toISOString(),
-    pageUrl: tab.url || followState.pageUrl || "",
-    pageTitle: tab.title || followState.pageTitle || "",
-    journal: [...(followState.journal || [])],
-    harEntries: [...(followState.harEntries || [])],
-    pageCookies: [...(followState.pageCookies || [])],
-    eventBuffer: [...(followState.eventBuffer || [])],
+  const shared = seed.session;
+  const session = createEmptySession(shared.mode || followState?.mode || "both", {
+    paused: !!shared.paused,
+    startedAt: shared.startedAt || new Date().toISOString(),
+    pageUrl: tab.url || "",
+    pageTitle: tab.title || "",
+    // Share arrays/sets by reference so all tabs feed one export
+    journal: shared.journal,
+    harEntries: shared.harEntries,
+    networkRequestIds: shared.networkRequestIds instanceof Set
+      ? shared.networkRequestIds
+      : new Set(shared.networkRequestIds || []),
+    pageCookies: shared.pageCookies,
+    eventBuffer: shared.eventBuffer,
+    skippedNoise: shared.skippedNoise instanceof Set ? shared.skippedNoise : new Set(),
   });
-  for (const id of followState.networkRequestIds || []) {
-    session.networkRequestIds.add(id);
-  }
 
   activeSessions.set(tabId, session);
-  followState.awaitingTab = false;
-  followState.lastTabId = tabId;
-  followState.windowId = tab.windowId;
-  followState.pageUrl = session.pageUrl;
-  followState.pageTitle = session.pageTitle;
-  followState.pendingTabIds = (followState.pendingTabIds || []).filter((id) => id !== tabId);
+
+  if (!followState) {
+    followState = {
+      mode: session.mode,
+      paused: !!session.paused,
+      startedAt: session.startedAt,
+      journal: session.journal,
+      harEntries: session.harEntries,
+      networkRequestIds: session.networkRequestIds,
+      pageCookies: session.pageCookies,
+      pageUrl: session.pageUrl,
+      pageTitle: session.pageTitle,
+      eventBuffer: session.eventBuffer,
+      windowId: tab.windowId,
+      lastTabId: tabId,
+      pendingTabIds: [],
+      awaitingTab: false,
+      multiTab: true,
+    };
+  } else {
+    followState.awaitingTab = false;
+    followState.lastTabId = tabId;
+    followState.windowId = tab.windowId ?? followState.windowId;
+    followState.pageUrl = session.pageUrl || followState.pageUrl;
+    followState.pageTitle = session.pageTitle || followState.pageTitle;
+    followState.journal = session.journal;
+    followState.harEntries = session.harEntries;
+    followState.eventBuffer = session.eventBuffer;
+    followState.pageCookies = session.pageCookies;
+    followState.networkRequestIds = session.networkRequestIds;
+    followState.pendingTabIds = (followState.pendingTabIds || []).filter((id) => id !== tabId);
+    followState.multiTab = true;
+  }
   clearFollowGraceTimer();
 
   await enableDomains(tabId, session.mode);
@@ -1660,21 +1815,22 @@ async function continueRecordingOnTab(tabId, { force = false } = {}) {
   updateBadge(tabId, session);
 
   recordEvent(tabId, "console", "info", {
-    text: `Continued recording on new page: ${session.pageUrl || "(unknown URL)"}`,
+    text: `Multi-tab capture attached (${activeSessions.size} tabs): ${session.pageUrl || "(unknown URL)"}`,
     level: "info",
   });
 
-  return { success: true, mode: session.mode, continued: true };
+  return { success: true, mode: session.mode, continued: true, tabs: activeSessions.size };
+}
+
+async function continueRecordingOnTab(tabId, opts = {}) {
+  // Back-compat name used by listeners — always means "join the live capture"
+  if (!isRecordingActive()) return { success: false, error: "No follow session" };
+  return attachAdditionalTab(tabId, opts);
 }
 
 async function tryFollowNewTab(tabId, meta = {}) {
-  if (!followState?.awaitingTab && !(followState?.pendingTabIds || []).includes(tabId)) {
-    // Also continue if we have followState but no active attachment at all
-    if (!followState || activeSessions.size > 0) return;
-  }
-  if (!followState) return;
+  if (!isRecordingActive()) return;
 
-  // Prefer tabs opened by the recorded tab, or in the same window.
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
@@ -1682,24 +1838,22 @@ async function tryFollowNewTab(tabId, meta = {}) {
     return;
   }
 
+  const seed = getLiveCaptureSeed();
+  const windowId = followState?.windowId ?? seed?.session?.windowId ?? null;
+  const sameWindow = windowId == null || tab.windowId === windowId;
   const openedByRecorded =
     meta.openerTabId != null &&
-    (meta.openerTabId === followState.lastTabId ||
-      followState.pendingTabIds?.includes(meta.openerTabId));
-  const sameWindow =
-    followState.windowId == null || tab.windowId === followState.windowId;
-  const wasPending = (followState.pendingTabIds || []).includes(tabId);
+    (activeSessions.has(meta.openerTabId) ||
+      meta.openerTabId === followState?.lastTabId ||
+      followState?.pendingTabIds?.includes(meta.openerTabId));
 
-  if (!openedByRecorded && !sameWindow && !wasPending && !followState.awaitingTab) {
+  // While recording: attach sibling tabs in the same window OR opener chain.
+  // This covers AmiJobs Smart Apply / Glassdoor popups while SERP stays open.
+  if (!sameWindow && !openedByRecorded && !followState?.awaitingTab) {
     return;
   }
 
-  // If awaiting any replacement page, accept same-window tabs / opener chain.
-  if (followState.awaitingTab && !openedByRecorded && !sameWindow && !wasPending) {
-    return;
-  }
-
-  await continueRecordingOnTab(tabId);
+  await attachAdditionalTab(tabId);
 }
 
 async function finalizeFollowStop() {
@@ -1723,13 +1877,20 @@ async function finalizeFollowStop() {
     pageCookies: [...(followState.pageCookies || [])],
     eventBuffer: [...(followState.eventBuffer || [])],
   });
-  for (const id of followState.networkRequestIds || []) {
-    session.networkRequestIds.add(id);
+  const followIds = followState.networkRequestIds;
+  if (followIds instanceof Set) {
+    for (const id of followIds) session.networkRequestIds.add(id);
+  } else {
+    for (const id of followIds || []) session.networkRequestIds.add(id);
   }
   activeSessions.set(fakeTabId, session);
   const capture = snapshotCapture(fakeTabId);
   activeSessions.delete(fakeTabId);
   clearFollowState();
+  if (attachSweepTimer) {
+    clearInterval(attachSweepTimer);
+    attachSweepTimer = null;
+  }
   await clearActiveRecordingsStore();
   chrome.storage.local
     .set({
@@ -1834,12 +1995,44 @@ async function attachToTab(tabId, mode = "both") {
   startFlushTimer(tabId);
   updateBadge(tabId, activeSessions.get(tabId));
 
+  const session = activeSessions.get(tabId);
+  let windowId = null;
+  try {
+    windowId = (await chrome.tabs.get(tabId)).windowId;
+  } catch {
+    // ignore
+  }
+
+  // Seed multi-tab controller immediately (not only after a close)
+  followState = {
+    mode,
+    paused: false,
+    startedAt: session.startedAt,
+    journal: session.journal,
+    harEntries: session.harEntries,
+    networkRequestIds: session.networkRequestIds,
+    pageCookies: session.pageCookies,
+    pageUrl,
+    pageTitle,
+    eventBuffer: session.eventBuffer,
+    windowId,
+    lastTabId: tabId,
+    pendingTabIds: [],
+    awaitingTab: false,
+    multiTab: true,
+  };
+  await persistFollowState();
+
   const modeLabel =
     mode === "logs" ? "logs" : mode === "network" ? "network traffic" : "logs + network";
   recordEvent(tabId, "console", "info", {
-    text: `DevTools MCP Logger activated — recording ${modeLabel}. Interact with the page (or reload) to capture traffic.`,
+    text: `DevTools MCP Logger activated — recording ${modeLabel} on all pages in this window until you click Stop.`,
     level: "info",
   });
+
+  // Attach other already-open http(s) tabs in the same window (SERP + apply flows)
+  attachOpenTabsInWindow(windowId).catch(() => {});
+  scheduleAttachSweep();
 
   return { success: true, mode };
 }
@@ -1847,17 +2040,15 @@ async function attachToTab(tabId, mode = "both") {
 async function detachFromTab(tabId) {
   // Stop while waiting for a replacement page (no live debugger tab)
   if (!activeSessions.has(tabId) && followState) {
-    // If another tab still holds the session, stop that instead
     if (activeSessions.size > 0) {
       const [otherId] = activeSessions.keys();
-      clearFollowState();
       return detachFromTab(otherId);
     }
     return finalizeFollowStop();
   }
 
   const session = activeSessions.get(tabId);
-  if (!session) {
+  if (!session && activeSessions.size === 0) {
     return {
       success: true,
       saved: !!lastSession,
@@ -1866,38 +2057,58 @@ async function detachFromTab(tabId) {
     };
   }
 
+  // Manual Stop ends the whole multi-tab capture
+  const tabIds = activeSessions.size
+    ? [...activeSessions.keys()]
+    : session
+      ? [tabId]
+      : [];
+
+  // Snapshot from the richest attached session (shared arrays)
+  const primaryId = tabIds.includes(tabId) ? tabId : tabIds[0];
+  const capture = snapshotCapture(primaryId);
+
+  for (const id of tabIds) {
+    stopFlushTimer(id);
+    try {
+      await flushEvents(id);
+    } catch {
+      // ignore
+    }
+    try {
+      await chrome.debugger.detach({ tabId: id });
+    } catch {
+      // Tab might already be closed
+    }
+    activeSessions.delete(id);
+    updateBadge(id, null);
+  }
+
+  if (attachSweepTimer) {
+    clearInterval(attachSweepTimer);
+    attachSweepTimer = null;
+  }
   clearFollowState();
 
-  const capture = snapshotCapture(tabId);
-  stopFlushTimer(tabId);
-  await flushEvents(tabId);
-  await sendToMcpServer(`/session/${tabId}`, "DELETE");
+  await sendToMcpServer(`/session/${primaryId}`, "DELETE");
   await Promise.allSettled([
     postToWebhook("hermes", {
       kind: "session",
-      tabId: String(tabId),
+      tabId: String(primaryId),
       capture,
     }),
     postToWebhook("openclaw", {
       kind: "session",
-      tabId: String(tabId),
+      tabId: String(primaryId),
       capture,
     }),
   ]);
 
-  try {
-    await chrome.debugger.detach({ tabId });
-  } catch {
-    // Tab might already be closed
-  }
-
-  activeSessions.delete(tabId);
-  updateBadge(tabId, null);
   await clearActiveRecordingsStore();
   chrome.storage.local
     .set({
       [LIVE_STATS_KEY]: {
-        tabId,
+        tabId: primaryId,
         active: false,
         hasLastSession: true,
         harCount: capture.har?.log?.entries?.length || 0,
@@ -2182,22 +2393,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
-  if (!followState) return;
+  if (!isRecordingActive()) return;
   if (tab.id == null) return;
-  // Queue immediately; URL may still be empty/about:blank
-  if (!followState.pendingTabIds.includes(tab.id)) {
+  if (followState && !followState.pendingTabIds.includes(tab.id)) {
     followState.pendingTabIds.push(tab.id);
+    persistFollowState();
   }
-  persistFollowState();
   tryFollowNewTab(tab.id, { openerTabId: tab.openerTabId }).catch(() => {});
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  // Continue follow onto a newly navigated / completed page
-  if (followState && (followState.awaitingTab || followState.pendingTabIds?.includes(tabId))) {
+  // Attach any new/navigated page while a capture is running
+  if (isRecordingActive() && !activeSessions.has(tabId)) {
     if (changeInfo.status === "loading" || changeInfo.status === "complete" || changeInfo.url) {
-      if (isRecordableUrl(changeInfo.url || tab?.url || "")) {
-        continueRecordingOnTab(tabId).catch(() => {});
+      const url = changeInfo.url || tab?.url || "";
+      if (isRecordableUrl(url) || followState?.pendingTabIds?.includes(tabId) || followState?.awaitingTab) {
+        attachAdditionalTab(tabId).catch(() => {});
       }
     }
   }
@@ -2221,9 +2432,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onActivated.addListener((activeInfo) => {
-  if (!followState?.awaitingTab) return;
-  // User landed on a replacement tab — attach if recordable
-  continueRecordingOnTab(activeInfo.tabId).catch(() => {});
+  if (!isRecordingActive()) return;
+  if (activeSessions.has(activeInfo.tabId)) return;
+  // User focused another page while recording — join it into the capture
+  attachAdditionalTab(activeInfo.tabId).catch(() => {});
 });
 
 // Restore single last session + any live debugger attachments after SW restart
@@ -2235,9 +2447,12 @@ chrome.storage.local.get([LAST_SESSION_KEY]).then((stored) => {
 chrome.storage.session.get(FOLLOW_STATE_KEY).then((stored) => {
   if (stored?.[FOLLOW_STATE_KEY]) {
     followState = stored[FOLLOW_STATE_KEY];
+    // Revive network IDs as a Set so attach/park keep sharing one collection
+    followState.networkRequestIds = new Set(followState.networkRequestIds || []);
     if (followState.awaitingTab) {
       publishFollowAwaitingStats();
       startFollowGraceTimer();
+      scheduleAttachSweep();
     }
   }
 });
@@ -2297,9 +2512,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         filterNoiseTraffic: settingsCache.filterNoiseTraffic !== false,
         mcpConfigured: isMcpConfigured(),
         tip: followState?.awaitingTab && !session
-          ? "Page closed — waiting for the next page to continue recording. Click Stop when finished."
+          ? "No live tab attached — waiting to reattach. New pages are captured automatically until Stop."
           : session
-            ? "Recording continues across page closes until you click Stop."
+            ? `Recording ${activeSessions.size} tab(s). New pages (Smart Apply, popups) are included until Stop.`
             : null,
         stats: session || followState
           ? {
