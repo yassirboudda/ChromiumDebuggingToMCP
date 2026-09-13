@@ -1,6 +1,6 @@
 # DevTools MCP Logger
 
-A Chrome extension + MCP server that captures browser activity (network requests, console output, errors, **page actions** like clicks/inputs, DOM mutations, performance metrics), **exports network traffic as HAR**, and optionally exposes it to AI assistants via the Model Context Protocol (MCP).
+A Chrome/Firefox extension + MCP server that captures browser activity (network requests, console output, errors, **page actions** like clicks/inputs, DOM mutations, performance metrics), **exports network traffic as HAR**, and optionally exposes it to AI assistants via the Model Context Protocol (MCP).
 
 ## How It Works
 
@@ -41,6 +41,15 @@ A Chrome extension + MCP server that captures browser activity (network requests
 - Survives MV3 service-worker restarts while the debugger stays attached
 - **Log Journal** window with filters (including Actions), search, copy, and multi-format export
 - `chrome.storage` is used for saved endpoint settings, filters, live stats, and the last session snapshot
+
+### Firefox Extension (v1.6.0)
+Same UX and exports as Chrome, adapted for Firefox WebExtensions:
+- Network capture via `webRequest` + `filterResponseData` (Firefox has no Chrome-style CDP `debugger` attach)
+- Console/errors via injected page hooks (`content-logger.js`)
+- Page actions via the same TeachAnAgent-compatible recorder
+- Multi-tab recording until Stop, Pause/Resume, noise filter, Journal, HAR/MD/TXT/Actions export
+- Optional MCP / Hermes / OpenClaw webhook bridges
+- Load unpacked from `firefox-extension/` in `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** (select `manifest.json`)
 
 ### MCP Server
 - Exposes tools for GitHub Copilot:
@@ -88,6 +97,14 @@ The MCP server is already configured in `~/.config/Code/User/mcp.json`. If you n
 3. Click "Load unpacked"
 4. Select the `chrome-extension/` folder from this project
 5. Click **Reload** after pulling updates
+
+### 3b. Load Firefox Extension
+
+1. Open Firefox and go to `about:debugging#/runtime/this-firefox`
+2. Click **Load Temporary Add-on…**
+3. Select `firefox-extension/manifest.json`
+4. Pin the toolbar icon, open a normal `http(s)` page, then Activate Logs / Network / Both
+5. For a permanent install, use the signed XPI/release ZIP from GitHub Releases after AMO signing (temporary add-ons reset when Firefox restarts)
 
 ### 4. Quick Launch (Alternative)
 

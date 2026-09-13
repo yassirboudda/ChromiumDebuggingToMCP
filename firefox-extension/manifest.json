@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "DevTools MCP Logger (Firefox)",
+  "description": "Record logs, network, and page actions until Stop. Export HAR/Markdown/JSON. Optional MCP/Hermes/OpenClaw bridges.",
+  "version": "1.6.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "devtools-mcp-logger@yassirboudda.com",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "storage",
+    "activeTab",
+    "scripting",
+    "webRequest",
+    "webRequestFilterResponse",
+    "webRequestBlocking",
+    "cookies"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["idb-export.js", "background.js"]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "DevTools MCP Logger",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
