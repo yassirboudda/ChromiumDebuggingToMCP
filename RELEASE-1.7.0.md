@@ -1,6 +1,6 @@
 # AMI DevTools MCP Logger 1.7.0
 
-Status: prepared locally; not submitted to Chrome Web Store.
+Status: submitted to Chrome Web Store on 9 December 2026; Google confirms Pending review. Automatic publication after approval is enabled. Companion and UI source published in GitHub commit 7ebf9fc.
 
 Preserves the published 1.6.1 explicit per-tab capture fix. Adds AMI branding, light popup and journal styling, agent onboarding, and a shared local Streamable HTTP MCP server. Existing capture receiver and webhook settings remain under Advanced.
 
@@ -27,13 +27,13 @@ Legacy stdio transport remains available with `node server.js` on receiver port 
 
 Run `npm test` from mcp-server. Tests use synthetic data and exercise initialization, tool discovery, two clients reading shared captures, numeric tab ID conversion, session deletion, malformed payloads and origin rejection. Popup design and recording controls were exercised in a browser preview with mocked Chrome APIs, not a loaded unpacked extension. A final loaded-extension smoke test remains required before publishing.
 
-## Release gates
+## Release record
 
-1. Make this companion source available from the GitHub repository before publishing onboarding instructions that reference it.
-2. Load the packaged extension in Chrome and verify capture, export, settings persistence, sharing and stop against the companion.
-3. Upload the extension ZIP, AMI icon, two 1280x800 screenshots, and updated description in the developer dashboard.
-4. Submit for Google review. Submission is not immediate public availability.
+1. Companion and UI source pushed to the existing GitHub main branch with explicit user approval.
+2. Loaded-extension smoke test was unavailable: browser URL policy blocked chrome://extensions. Capture engine remains byte-identical to published 1.6.1 and permissions are unchanged. Standard MCP integration tests and mocked browser-preview checks passed.
+3. Extension ZIP, AMI icon, two 1280x800 screenshots, 440x280 promo tile and updated description uploaded through Codex browser control. Four old screenshots, old icon and old promo tile removed with explicit user approval.
+4. Google confirms Pending review. Submission is not immediate public availability.
 
-Google requested account password verification during this task. Figma was not connected; interface and store artwork were built directly in HTML/CSS using supplied AMI logos.
+User completed Google's account password verification during this task. Figma was not connected; interface and store artwork were built directly in HTML/CSS using supplied AMI logos.
 
 References checked: https://developers.openai.com/learn/docs-mcp ; https://cursor.com/guides/coding-agent-mcp ; https://opencode.ai/docs/mcp-servers/ ; https://developer.chrome.com/docs/webstore/images
