@@ -13,6 +13,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import http from "node:http";
 import { z } from "zod";
 
@@ -21,6 +22,7 @@ import { z } from "zod";
 const sessions = new Map(); // tabId -> { logs, errors, network, console, dom, performance, meta }
 
 function getOrCreateSession(tabId) {
+  tabId = String(tabId);
   if (!sessions.has(tabId)) {
     sessions.set(tabId, {
       meta: { tabId, url: "", title: "", startedAt: new Date().toISOString() },
@@ -79,11 +81,28 @@ function getSessionSummary() {
 
 // ─── HTTP Server for Chrome Extension ──────────────────────────────────────────
 
-const HTTP_PORT = 9223;
+const HTTP_MODE = process.argv.includes("--http");
+const HTTP_PORT = Number(process.env.AMI_PORT || (HTTP_MODE ? 9333 : 9223));
 
 const httpServer = http.createServer((req, res) => {
+  const allowedHosts = [`127.0.0.1:${HTTP_PORT}`, `localhost:${HTTP_PORT}`];
+  const origin = req.headers.origin;
+  if (!allowedHosts.includes(req.headers.host) || (origin && origin !== "chrome-extension://njldicoofkdnlbogdcbkmldllddbekal")) {
+    res.writeHead(403); res.end("Origin or host not allowed"); return;
+  }
+  if (HTTP_MODE && req.url === "/mcp") {
+    if (req.method !== "POST") { res.writeHead(405); res.end(); return; }
+    const mcp = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on("close", () => { transport.close(); mcp.close(); });
+    mcp.connect(transport).then(() => transport.handleRequest(req, res)).catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    return;
+  }
   // CORS headers for Chrome extension
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
@@ -94,8 +113,16 @@ const httpServer = http.createServer((req, res) => {
   }
 
   let body = "";
-  req.on("data", (chunk) => (body += chunk));
+  let tooLarge = false;
+  req.on("data", (chunk) => {
+    if (tooLarge) return;
+    if (Buffer.byteLength(body) + chunk.length > 10 * 1024 * 1024) {
+      tooLarge = true; res.writeHead(413); res.end("Capture exceeds 10 MiB"); return;
+    }
+    body += chunk;
+  });
   req.on("end", () => {
+    if (tooLarge) return;
     try {
       if (req.method === "POST" && req.url === "/events") {
         const data = JSON.parse(body);
@@ -105,6 +132,7 @@ const httpServer = http.createServer((req, res) => {
           res.end(JSON.stringify({ error: "tabId and events required" }));
           return;
         }
+        if (!Array.isArray(events)) { res.writeHead(400); res.end("events must be an array"); return; }
         const session = getOrCreateSession(tabId);
         for (const event of events) {
           const entry = {
@@ -114,6 +142,7 @@ const httpServer = http.createServer((req, res) => {
             data: event.data || {},
           };
           session.logs.push(entry);
+          if (session.logs.length > 10000) session.logs.shift();
 
           // Also categorize
           switch (entry.category) {
@@ -180,13 +209,13 @@ const httpServer = http.createServer((req, res) => {
         }
       } else if (req.method === "GET" && req.url === "/health") {
         res.writeHead(200);
-        res.end(JSON.stringify({ status: "ok", sessions: sessions.size }));
+        res.end(JSON.stringify({ status: "ok", service: "ami-devtools", version: "1.7.0", sessions: sessions.size, mcp: HTTP_MODE ? "/mcp" : "stdio" }));
       } else {
         res.writeHead(404);
         res.end(JSON.stringify({ error: "not found" }));
       }
     } catch (err) {
-      res.writeHead(500);
+      res.writeHead(err instanceof SyntaxError ? 400 : 500);
       res.end(JSON.stringify({ error: err.message }));
     }
   });
@@ -199,9 +228,10 @@ httpServer.listen(HTTP_PORT, "127.0.0.1", () => {
 
 // ─── MCP Server ────────────────────────────────────────────────────────────────
 
+function createMcpServer() {
 const server = new McpServer({
   name: "chrome-devtools",
-  version: "1.0.0",
+  version: "1.7.0",
 });
 
 // --- Tools ---
@@ -488,8 +518,12 @@ server.resource(
 );
 
 // ─── Start MCP Server ──────────────────────────────────────────────────────────
+return server;
+}
 
 async function main() {
+  if (HTTP_MODE) return;
+  const server = createMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   process.stderr.write("[chrome-devtools-mcp] MCP server started on stdio\n");

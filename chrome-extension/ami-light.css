@@ -1,0 +1,37 @@
+:root { color-scheme: light; --ink:#192028; --muted:#5e6a76; --line:#e1e6e9; --accent:#17694f; }
+body { background:#f6f7f8; color:var(--ink); font-family:Inter,system-ui,sans-serif; }
+body.popup { width:400px; }
+.popup .container { padding:22px; }
+.header { padding-bottom:18px; border-bottom:1px solid var(--line); margin-bottom:18px; }
+.logo { gap:12px; } .ami-mark { width:42px;height:42px;border-radius:12px;object-fit:contain; }
+.title { color:var(--ink);font-size:14px;letter-spacing:-.3px; }
+.brand-subtitle { display:block;font-size:10px;font-weight:500;color:var(--muted);margin-top:4px; }
+.icon-btn,.btn-secondary,.btn-mode,.stat,.tab-info,.settings-panel,.export-menu { background:#fff;color:var(--ink);border:1px solid var(--line);box-shadow:0 2px 3px #19202804; }
+.icon-btn:hover,.btn-secondary:hover:not(:disabled),.btn-mode:hover:not(:disabled),.export-menu button:hover { background:#edf2f0; }
+.btn { border-radius:11px;min-height:38px; } .btn-mode { min-height:82px;padding:12px 7px;gap:7px; }
+.btn-mode-primary,.btn-activate { background:var(--ink);color:#fff;border-color:var(--ink); }
+.btn-mode-primary:hover:not(:disabled),.btn-activate:hover:not(:disabled) { background:#304538; }
+.mode-title {font-size:14px;} .mode-sub {font-size:10px;line-height:1.4;}
+.tab-info {padding:12px;border-radius:12px;margin:16px 0;} .tab-url,.field,.check-field,.settings-panel h3 {color:var(--muted);}
+.settings-panel {border-radius:14px;padding:16px;max-height:430px;overflow:auto;}
+.settings-panel h3 {margin-top:12px;} .settings-hint {color:var(--muted);font-size:11px;line-height:1.6;margin:8px 0 12px;}
+.field input,.field select,textarea,.filter-select,.search-input {background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:9px;}
+input[type=checkbox] {accent-color:var(--accent);} :focus-visible {outline:2px solid #17694f;outline-offset:3px;}
+.info-banner,.tip-banner {background:#edf5f1;color:#21614b;border:1px solid #cfe2d7;border-radius:10px;line-height:1.5;}
+.info-banner small {color:#456552;} .warning {background:#fff6e6;color:#80590e;border-color:#ebd5a5;}
+.stats {grid-template-columns:repeat(5,1fr);} .stat {padding:12px 2px;border-radius:10px;}
+.stat-label {color:var(--muted);} .stat-value,.session-label {color:var(--accent);} .error-text,.settings-msg.error {color:#b33440!important;}
+.status-dot.connected {background:#269e72;box-shadow:none;} .status-dot.disconnected {background:#d54b58;box-shadow:none;}
+.settings-msg {color:var(--accent);} .har-count,.footer {color:var(--muted);} .footer {border-top:1px solid var(--line);padding-top:15px;margin-top:16px;font-size:10px;}
+.export-menu button {color:var(--ink);} .btn-pause {background:#fff0ca;color:#70531e;} .btn-deactivate {background:#fce9eb;color:#a52a38;}
+.agent-card {border:1px solid var(--line);border-radius:14px;padding:16px;background:#fff;margin:16px 0;}
+.eyebrow {color:var(--accent);font-size:10px;letter-spacing:1.2px;text-transform:uppercase;font-weight:700;}
+.agent-card h2 {font-size:16px;margin:7px 0;letter-spacing:-.4px;} .agent-card p {color:var(--muted);font-size:11px;line-height:1.6;margin-bottom:12px;}
+.agent-card .btn {width:100%;} details summary {cursor:pointer;font-size:12px;font-weight:600;padding:12px 0;}
+.agent-setup {margin-top:14px;border-top:1px solid var(--line);padding-top:12px;} .agent-setup code {word-break:break-all;display:block;font-size:10px;line-height:1.7;background:#f4f6f5;padding:10px;border-radius:8px;white-space:pre-wrap;}
+.agent-setup select {width:100%;padding:8px;background:#fff;border:1px solid var(--line);border-radius:8px;margin:8px 0;}
+.agent-setup textarea {width:100%;height:100px;font-family:monospace;font-size:10px;resize:vertical;}
+.agent-status {display:block;font-size:11px;line-height:1.5;margin:8px 0;color:var(--muted);}
+/* Journal keeps its information density while sharing the light palette. */
+.header h1,.log-message,.log-entry,.log-time {color:var(--ink);} .log-entry,.logs-container,.stats-bar,.filter-select,.search-input {background:#fff;border-color:var(--line);}
+.log-data {color:var(--ink);} .log-detail {background:#f1f5f3;color:#344a40;border-color:var(--line);} .log-entry:hover {background:#f1f5f3;}

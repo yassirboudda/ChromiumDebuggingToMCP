@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "DevTools MCP Logger",
-  "description": "Record logs, network, and page actions (clicks/inputs) until Stop. Export HAR/Markdown/JSON. Optional MCP bridges.",
-  "version": "1.6.0",
+  "name": "AMI DevTools MCP Logger - Let AI Agent use your real browser",
+  "description": "Capture browser logs, network requests and actions. Share live context with AI coding agents through a local MCP bridge.",
+  "version": "1.7.0",
   "permissions": [
     "debugger",
     "activeTab",

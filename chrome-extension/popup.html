@@ -4,20 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="popup.css">
+  <title>AMI DevTools MCP Logger</title>
+  <link rel="stylesheet" href="ami-light.css">
 </head>
-<body>
+<body class="popup">
   <div class="container">
     <div class="header">
       <div class="logo">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <circle cx="12" cy="12" r="10" stroke="#4FC3F7" stroke-width="2"/>
-          <circle cx="12" cy="12" r="4" fill="#4FC3F7"/>
-          <line x1="12" y1="2" x2="12" y2="6" stroke="#4FC3F7" stroke-width="2"/>
-          <line x1="12" y1="18" x2="12" y2="22" stroke="#4FC3F7" stroke-width="2"/>
-          <line x1="2" y1="12" x2="6" y2="12" stroke="#4FC3F7" stroke-width="2"/>
-          <line x1="18" y1="12" x2="22" y2="12" stroke="#4FC3F7" stroke-width="2"/>
-        </svg>
-        <span class="title">DevTools MCP Logger</span>
+        <img class="ami-mark" src="icons/icon128.png" alt="AMI">
+        <span class="title">DevTools MCP Logger<span class="brand-subtitle">Your browser. Your agent. Connected.</span></span>
       </div>
       <div class="header-actions">
         <div id="server-status" class="status-dot idle" title="MCP optional"></div>
@@ -31,8 +26,8 @@
     </div>
 
     <div id="record-tip" class="info-banner tip-banner hidden">
-      <span>Records all pages/tabs until you click Stop</span>
-      <small>Also records clicks, inputs &amp; navigation (TeachAnAgent-style). New tabs join one capture.</small>
+      <span>Records this tab until you stop or close it</span>
+      <small>Also records clicks, inputs &amp; navigation (TeachAnAgent-style).</small>
     </div>
 
     <div id="last-session-banner" class="info-banner hidden">
@@ -48,10 +43,10 @@
       </label>
       <p class="settings-hint">Filters GA/ads pixels, Datadog RUM, Podscribe, beacons, and JS/CSS CDN files. Keeps API/GraphQL calls + cookies for agents/CLIs.</p>
 
-      <h3>MCP endpoint (optional)</h3>
+      <details><summary>Advanced receivers &amp; webhooks</summary><h3>Advanced capture receiver</h3>
       <label class="check-field">
         <input id="mcp-enabled" type="checkbox">
-        <span>Send events to an MCP server</span>
+        <span>Send captures to a custom HTTP receiver</span>
       </label>
       <div id="mcp-fields" class="mcp-fields hidden">
         <label class="field">
@@ -93,13 +88,13 @@
             <input id="auth-header-value" type="password" placeholder="Bearer …" autocomplete="off">
           </label>
         </div>
-        <p class="settings-hint">Only used when enabled. Non-localhost URLs need host permission.</p>
+        <p class="settings-hint">Receiver must implement /health, /meta and /events. A generic MCP URL is not a capture receiver.</p>
       </div>
       <div class="settings-actions">
         <button id="settings-save" class="btn btn-activate">Save</button>
-        <button id="settings-test" class="btn btn-secondary">Test MCP</button>
+        <button id="settings-test" class="btn btn-secondary">Test receiver</button>
       </div>
-      <h3>Local agent bridges (optional)</h3>
+      <h3>Custom webhook bridges</h3>
       <label class="check-field">
         <input id="hermes-enabled" type="checkbox">
         <span>POST captures to Hermes bridge</span>
@@ -137,9 +132,28 @@
         </label>
       </div>
       <p class="settings-hint">These bridges receive JSON POST payloads for `meta`, `events`, and final `session` captures. Settings are saved locally so you do not have to re-enter endpoints or tokens.</p>
-      <div id="settings-msg" class="settings-msg"></div>
+      </details><div id="settings-msg" class="settings-msg"></div>
     </div>
 
+    <section class="agent-card">
+      <span class="eyebrow">AMI · Agent connection</span>
+      <h2>Bring your browser into the conversation.</h2>
+      <p>Share live logs, network requests and recorded actions through one local MCP bridge. Your agent reads captures when it calls a tool.</p>
+      <button id="agent-toggle" class="btn btn-activate">Connect your AI agent ↗</button>
+      <div id="agent-setup" class="agent-setup hidden">
+        <p>1. Install the companion server from the extension’s GitHub repository, then run in its mcp-server folder:</p>
+        <code>npm ci
+node server.js --http</code>
+        <p>2. Add this server to your agent. Both apps must run on this computer.</p>
+        <label class="field"><span>Your agent</span><select id="agent-client"><option value="codex">Codex</option><option value="cursor">Cursor</option><option value="claude">Claude Code</option><option value="opencode">OpenCode</option><option value="other">Hermes / T3 / other MCP client</option></select></label>
+        <textarea id="agent-config" readonly aria-label="Agent connection configuration"></textarea>
+        <button id="agent-copy" class="btn btn-secondary">Copy setup</button>
+        <p>3. Enable live sharing. Then start a recording for this tab.</p>
+        <button id="agent-connect" class="btn btn-activate">Enable local live sharing</button>
+        <span id="agent-message" role="status" class="agent-status">Off by default. Only explicitly started recordings are shared. Captures can contain private page and network data.</span>
+        <p>For Hermes and T3, use a custom MCP server only if your version supports it. Otherwise export Markdown and attach it to your chat. No universal agent inbox exists.</p>
+      </div>
+    </section>
     <div class="tab-info">
       <div id="tab-url" class="tab-url">Loading...</div>
       <div id="session-label" class="session-label hidden"></div>
@@ -211,11 +225,12 @@
     </div>
 
     <div class="footer">
-      <small>v1.6.0 · Actions + multi-tab until Stop · MCP/Hermes/OpenClaw optional</small>
+      <small>AMI · v1.7.0 · Capture locally. Share when you choose.</small>
     </div>
   </div>
 
   <script src="idb-export.js"></script>
   <script src="popup.js"></script>
+  <script src="agent-setup.js"></script>
 </body>
 </html>

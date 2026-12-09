@@ -79,7 +79,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const s = changes.liveStats.newValue;
     if (!s) return;
     // Accept stats for this tab, or follow-recording while awaiting a replacement page
-    if (s.tabId != null && s.tabId !== currentTabId && !s.following && !s.awaitingTab) return;
+    if (s.tabId != null && s.tabId !== currentTabId) return;
     applyLiveStats(s);
   });
   chrome.storage.local.get("liveStats").then((stored) => {
@@ -387,8 +387,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     hasLastSession = !!resp.hasLastSession;
     if (resp.active) {
       setActiveState(true, resp.mode, resp.paused, {
-        awaitingTab: !!resp.awaitingTab,
-        following: !!resp.following,
         tip: resp.tip,
       });
       if (resp.stats) applyStats(resp.stats);
@@ -417,13 +415,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     isPaused = !!paused;
     currentMode = mode || currentMode;
     sessionLabel.classList.remove("hidden");
-    if (extras.awaitingTab) {
-      sessionLabel.textContent = `Waiting for next page · ${modeLabel(currentMode)}`;
-    } else {
-      sessionLabel.textContent = isPaused
-        ? `Paused · ${modeLabel(currentMode)}`
-        : `Recording · ${modeLabel(currentMode)}`;
-    }
+    sessionLabel.textContent = isPaused
+      ? `Paused · ${modeLabel(currentMode)}`
+      : `Recording · ${modeLabel(currentMode)}`;
     pauseText.textContent = isPaused ? "Resume" : "Pause";
     pauseBtn.classList.toggle("is-paused", isPaused);
     pauseBtn.title = isPaused ? "Recording is paused — click to resume" : "Pause recording";
@@ -448,9 +442,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       updateLastSessionBanner();
       if (recordTip) {
         if (extras.tip) recordTip.textContent = extras.tip;
-        else if (!extras.awaitingTab) {
+        else {
           recordTip.textContent =
-            "Recording continues across page closes until you click Stop. Interact with the page to capture traffic.";
+            "Recording stays on this tab until you stop or close it.";
         }
         recordTip.classList.remove("hidden");
       }

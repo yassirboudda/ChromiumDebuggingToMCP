@@ -1,4 +1,6 @@
-# DevTools MCP Logger
+# AMI DevTools MCP Logger
+
+Version 1.7.0 adds AMI light UI and a shared local MCP HTTP bridge. Read [current setup and release notes](RELEASE-1.7.0.md) before the legacy guide below. The shared endpoint is `http://127.0.0.1:9333/mcp`; the extension sends capture data to `http://127.0.0.1:9333`. Legacy stdio uses receiver port 9223. Agents read captures through tools; this extension does not provide general browser-control tools.
 
 A Chrome/Firefox extension + MCP server that captures browser activity (network requests, console output, errors, **page actions** like clicks/inputs, DOM mutations, performance metrics), **exports network traffic as HAR**, and optionally exposes it to AI assistants via the Model Context Protocol (MCP).
 
